@@ -36,9 +36,10 @@ import {
   TrendingDown,
   TrendingUp,
   ClipboardList,
-  Scale
+  Scale,
+  Receipt
 } from 'lucide-react';
-import { compressImage, analyzeProductImage, suggestStoresAndEquivalents, suggestPossibleProducts, generateFallbackStoreSuggestions } from '../utils/geminiService';
+import { compressImage, analyzeProductImage, analyzeReceiptImage, suggestStoresAndEquivalents, suggestPossibleProducts, generateFallbackStoreSuggestions } from '../utils/geminiService';
 import { findSimilarity, findSimilarHouseholdItems, findHouseholdSimilarity, normalizeString, matchesFlexibleSearch, scoreHouseholdItemSearch } from '../utils/similarity';
 import { safeNumber, sanitizeHouseholdItem, sanitizeHouseholdList } from '../utils/sanitizers';
 import { getLocalDateString, formatDisplayDate } from '../utils/dateUtils';
@@ -307,6 +308,17 @@ export default function PriceComparatorModule({
   const [inStoreChecker, setInStoreChecker] = useState(null);
   // inStoreChecker shape: { targetItem: Object|null, productName: string, category: string, storeName: string, variety: string, price: string, quantity: string, rating: string, opinion: string, isFavorite: boolean }
 
+  // 4. Receipt / Ticket Scanner State ("Tomar la foto al ticket y en automático sugerir agregar producto o actualizar precio")
+  const [isReceiptScannerOpen, setIsReceiptScannerOpen] = useState(false);
+  const [isScanningReceipt, setIsScanningReceipt] = useState(false);
+  const [receiptImage, setReceiptImage] = useState('');
+  const [receiptStoreName, setReceiptStoreName] = useState('');
+  const [receiptDate, setReceiptDate] = useState(() => getLocalDateString());
+  const [receiptSummaryNote, setReceiptSummaryNote] = useState('');
+  const [receiptRows, setReceiptRows] = useState([]);
+  const [receiptMarkBought, setReceiptMarkBought] = useState(true);
+  const receiptFileInputRef = useRef(null);
+
   // Handle Photo Upload with Multimodal AI Vision
   const handlePhotoUpload = async (e) => {
     const file = e.target.files?.[0];
@@ -365,7 +377,7 @@ export default function PriceComparatorModule({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [isExplorerProductPickerOpen]);
 
-  const categories = ['All', 'Skincare', 'Dental', 'Higiene', 'Despensa', 'Limpieza', 'Otros'];
+  const categories = ['All', 'Skincare', 'Dental', 'Higiene', 'Despensa', 'Limpieza', 'Mascota', 'Otros'];
   const storesPreset = [
     "Costco",
     "Sam's Club",
@@ -378,10 +390,330 @@ export default function PriceComparatorModule({
     "Farmacias Guadalajara",
     "Farmacia Benavides",
     "Farmacia del Ahorro",
+    "Petco",
     "Amazon",
     "Mercado Libre",
     "Liverpool"
   ];
+
+  // Cross-check a receipt line item against user's registered householdItems
+  const evaluateReceiptRow = (rowInput, storeName, itemsCatalog) => {
+    const cleanStore = String(storeName || '').trim();
+    const normStore = cleanStore.toLowerCase();
+    const newPrice = safeNumber(rowInput.price, 0);
+    const newQty = Math.max(1, safeNumber(rowInput.quantity, 1));
+    const newVariety = String(rowInput.variety || '').trim();
+    const normVar = normalizeString(newVariety);
+
+    let matchedItem = null;
+    if (rowInput.matchedItemId && rowInput.matchedItemId !== '__NEW__') {
+      matchedItem = itemsCatalog.find(it => it && it.id === rowInput.matchedItemId) || null;
+    } else if (rowInput.matchedItemId !== '__NEW__') {
+      const simCandidates = findSimilarHouseholdItems(`${rowInput.name || ''} ${newVariety}`.trim(), itemsCatalog, 2);
+      if (simCandidates.length > 0 && simCandidates[0].score >= 0.55) {
+        matchedItem = simCandidates[0].item;
+      }
+    }
+
+    if (!matchedItem) {
+      return {
+        ...rowInput,
+        matchedItemId: '__NEW__',
+        matchedItemName: '',
+        suggestionType: 'new_product',
+        previousPrice: null,
+        previousQty: null,
+        previousDate: '',
+        priceDiff: null,
+        priceDiffPct: null,
+        wasPendingStore: false,
+        selected: rowInput.selected !== undefined ? rowInput.selected : true
+      };
+    }
+
+    const existingStores = Array.isArray(matchedItem.stores) ? matchedItem.stores : [];
+    const sameStoreEntries = existingStores.filter(
+      s => s && String(s.storeName || '').toLowerCase().trim() === normStore
+    );
+
+    let matchedStoreEntry = null;
+    if (sameStoreEntries.length > 0) {
+      matchedStoreEntry =
+        sameStoreEntries.find(s => normVar && normalizeString(s.variety || '') === normVar) ||
+        sameStoreEntries.find(s => {
+          const sv = normalizeString(s.variety || '');
+          return normVar && sv && (sv.includes(normVar) || normVar.includes(sv));
+        }) ||
+        sameStoreEntries[0];
+    }
+
+    const wasPendingStore = (Array.isArray(matchedItem.pendingStores) ? matchedItem.pendingStores : []).some(
+      ps => ps && String(ps.storeName || '').toLowerCase().trim() === normStore
+    );
+
+    if (matchedStoreEntry) {
+      const prevPrice = safeNumber(matchedStoreEntry.price, 0);
+      const prevQty = Math.max(1, safeNumber(matchedStoreEntry.quantity, 1));
+      const diff = newPrice - prevPrice;
+      const pct = prevPrice > 0 ? (diff / prevPrice) * 100 : 0;
+      const isPriceChanged = Math.abs(diff) >= 0.5;
+
+      return {
+        ...rowInput,
+        matchedItemId: matchedItem.id,
+        matchedItemName: matchedItem.name,
+        suggestionType: isPriceChanged ? 'price_changed' : 'same_price',
+        previousPrice: prevPrice,
+        previousQty: prevQty,
+        previousDate: matchedStoreEntry.updatedAt || '',
+        priceDiff: diff,
+        priceDiffPct: pct,
+        wasPendingStore,
+        selected: rowInput.selected !== undefined ? rowInput.selected : isPriceChanged
+      };
+    }
+
+    return {
+      ...rowInput,
+      matchedItemId: matchedItem.id,
+      matchedItemName: matchedItem.name,
+      suggestionType: 'new_store',
+      previousPrice: null,
+      previousQty: null,
+      previousDate: '',
+      priceDiff: null,
+      priceDiffPct: null,
+      wasPendingStore,
+      selected: rowInput.selected !== undefined ? rowInput.selected : true
+    };
+  };
+
+  const handleReceiptPhotoUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    try {
+      setIsReceiptScannerOpen(true);
+      setIsExploringStores(false);
+      setIsStoreVisitOpen(false);
+      setIsAddingItem(false);
+      setIsScanningReceipt(true);
+      showToast('info', '🧾 Leyendo Ticket con IA', 'Extrayendo tienda, productos y comparando contra tus precios registrados...');
+
+      const { dataUrl, base64, mimeType } = await compressImage(file, 1000, 0.8);
+      setReceiptImage(dataUrl);
+
+      const safeCatalog = sanitizeHouseholdList(householdItems);
+      const parsed = await analyzeReceiptImage(base64, mimeType, geminiApiKey, safeCatalog);
+
+      const detectedStore = parsed.storeName || 'Supermercado';
+      setReceiptStoreName(detectedStore);
+      setReceiptDate(parsed.purchaseDate || getLocalDateString());
+      setReceiptSummaryNote(parsed.summaryNote || '');
+
+      const evaluatedRows = (parsed.items || []).map((raw, idx) =>
+        evaluateReceiptRow(
+          {
+            id: raw.id || `rcpt-${Date.now()}-${idx}`,
+            rawTicketText: raw.rawTicketText || raw.name,
+            name: raw.name || 'Producto',
+            variety: raw.variety || '',
+            category: raw.category || 'Despensa',
+            price: raw.price || '',
+            quantity: raw.quantity || 1,
+            unitLabel: raw.unitLabel || 'pza',
+            matchedItemId: raw.matchedExistingId || null
+          },
+          detectedStore,
+          safeCatalog
+        )
+      );
+
+      setReceiptRows(evaluatedRows);
+
+      const changedCount = evaluatedRows.filter(r => r.suggestionType === 'price_changed').length;
+      const newStoreCount = evaluatedRows.filter(r => r.suggestionType === 'new_store').length;
+      const newProdCount = evaluatedRows.filter(r => r.suggestionType === 'new_product').length;
+
+      if (evaluatedRows.length > 0) {
+        showToast(
+          'success',
+          `🧾 Ticket de ${detectedStore} Analizado`,
+          `${changedCount} precio(s) actualizado(s), ${newStoreCount} nueva(s) tienda(s) y ${newProdCount} producto(s) nuevo(s) sugerido(s).`
+        );
+      } else {
+        showToast('info', 'Ticket Cargado', parsed.summaryNote || 'Puedes añadir renglones del ticket manualmente abajo.');
+      }
+    } catch (err) {
+      console.error('Receipt scan error:', err);
+      showToast('error', 'Error al Leer Ticket', err.message || 'No se pudo procesar la foto del ticket.');
+    } finally {
+      setIsScanningReceipt(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleUpdateReceiptStoreName = (nextStore) => {
+    setReceiptStoreName(nextStore);
+    const safeCatalog = sanitizeHouseholdList(householdItems);
+    setReceiptRows(prev =>
+      prev.map(row => evaluateReceiptRow({ ...row, selected: undefined }, nextStore, safeCatalog))
+    );
+  };
+
+  const handleUpdateReceiptRowField = (rowId, patch) => {
+    const safeCatalog = sanitizeHouseholdList(householdItems);
+    setReceiptRows(prev =>
+      prev.map(row => {
+        if (row.id !== rowId) return row;
+        const merged = { ...row, ...patch };
+        if ('matchedItemId' in patch || 'price' in patch || 'quantity' in patch || 'variety' in patch) {
+          return evaluateReceiptRow(merged, receiptStoreName, safeCatalog);
+        }
+        return merged;
+      })
+    );
+  };
+
+  const handleAddManualReceiptRow = () => {
+    const safeCatalog = sanitizeHouseholdList(householdItems);
+    const blank = evaluateReceiptRow(
+      {
+        id: `rcpt-manual-${Date.now()}`,
+        rawTicketText: 'Agregado manual del ticket',
+        name: '',
+        variety: '',
+        category: 'Despensa',
+        price: '',
+        quantity: 1,
+        unitLabel: 'pza',
+        matchedItemId: '__NEW__',
+        selected: true
+      },
+      receiptStoreName || 'Supermercado',
+      safeCatalog
+    );
+    setReceiptRows(prev => [...prev, blank]);
+  };
+
+  const handleApplyReceiptSuggestions = () => {
+    const selectedRows = receiptRows.filter(
+      r => r.selected && String(r.name || '').trim() && safeNumber(r.price, 0) > 0
+    );
+    if (selectedRows.length === 0) {
+      showToast('warning', 'Sin Cambios Seleccionados', 'Selecciona al menos un producto con nombre y precio válido para aplicar.');
+      return;
+    }
+
+    const cleanStore = String(receiptStoreName || '').trim() || 'Supermercado';
+    const normStore = cleanStore.toLowerCase();
+    const targetDate = receiptDate || getLocalDateString();
+
+    let updatedPricesCount = 0;
+    let addedStoresCount = 0;
+    let createdProductsCount = 0;
+
+    setHouseholdItems(prev => {
+      let nextList = sanitizeHouseholdList(prev);
+
+      selectedRows.forEach((row, idx) => {
+        const p = safeNumber(row.price, 0);
+        const q = Math.max(1, safeNumber(row.quantity, 1));
+        const varStr = String(row.variety || '').trim();
+        const storeEntry = {
+          storeName: cleanStore,
+          variety: varStr,
+          price: p,
+          quantity: q,
+          unitPrice: q > 0 ? p / q : 0,
+          updatedAt: targetDate
+        };
+
+        if (row.matchedItemId && row.matchedItemId !== '__NEW__') {
+          const targetIdx = nextList.findIndex(it => it && it.id === row.matchedItemId);
+          if (targetIdx >= 0) {
+            const targetItem = nextList[targetIdx];
+            const currentStores = Array.isArray(targetItem.stores) ? targetItem.stores : [];
+            const hadSameStore = currentStores.some(
+              s => s && String(s.storeName || '').toLowerCase().trim() === normStore
+            );
+            const filteredStores = currentStores.filter(s => {
+              if (!s) return false;
+              const sameSt = String(s.storeName || '').toLowerCase().trim() === normStore;
+              if (!sameSt) return true;
+              if (varStr && s.variety && normalizeString(s.variety) !== normalizeString(varStr)) {
+                return true;
+              }
+              return false;
+            });
+            const updatedStores = [...filteredStores, storeEntry];
+            const updatedPending = (Array.isArray(targetItem.pendingStores) ? targetItem.pendingStores : []).filter(
+              ps => ps && String(ps.storeName || '').toLowerCase().trim() !== normStore
+            );
+            const updatedSubproducts = Array.from(
+              new Set([...(Array.isArray(targetItem.subproducts) ? targetItem.subproducts : []), ...(varStr ? [varStr] : [])])
+            );
+
+            let nextVerdict = targetItem.repurchaseVerdict;
+            if (receiptMarkBought && (nextVerdict === 'need_to_buy' || nextVerdict === 'running_low')) {
+              nextVerdict = 'yes';
+            }
+
+            nextList[targetIdx] = sanitizeHouseholdItem({
+              ...targetItem,
+              stores: updatedStores,
+              pendingStores: updatedPending,
+              subproducts: updatedSubproducts,
+              preferredStore: targetItem.preferredStore || cleanStore,
+              repurchaseVerdict: nextVerdict
+            });
+
+            if (hadSameStore) updatedPricesCount += 1;
+            else addedStoresCount += 1;
+            return;
+          }
+        }
+
+        // Create new product in comparator
+        const created = sanitizeHouseholdItem({
+          id: `item-rcpt-${Date.now()}-${idx}`,
+          name: String(row.name || '').trim(),
+          category: row.category || 'Despensa',
+          stores: [storeEntry],
+          pendingStores: [],
+          subproducts: varStr ? [varStr] : [],
+          preferredStore: cleanStore,
+          repurchaseVerdict: 'yes',
+          notes: row.rawTicketText && row.rawTicketText !== row.name
+            ? `Agregado desde ticket de ${cleanStore} (${row.rawTicketText}).`
+            : `Agregado desde ticket de ${cleanStore}.`
+        });
+        if (created) {
+          nextList = [created, ...nextList];
+          createdProductsCount += 1;
+        }
+      });
+
+      try {
+        localStorage.setItem('aura-household', JSON.stringify(nextList));
+        localStorage.setItem('aura-last-updated', Date.now().toString());
+      } catch (e) {
+        console.warn('Could not persist receipt updates immediately:', e);
+      }
+      return nextList;
+    });
+
+    const parts = [];
+    if (updatedPricesCount > 0) parts.push(`${updatedPricesCount} precio(s) actualizado(s)`);
+    if (addedStoresCount > 0) parts.push(`${addedStoresCount} tienda(s) agregada(s)`);
+    if (createdProductsCount > 0) parts.push(`${createdProductsCount} producto(s) nuevo(s)`);
+
+    showToast('success', '🧾 Ticket Aplicado al Comparador', parts.join(' • ') || 'Cambios guardados.');
+    setIsReceiptScannerOpen(false);
+    setReceiptRows([]);
+    setReceiptImage('');
+    setReceiptSummaryNote('');
+  };
 
   // Open Store & Equivalent Suggestions Explorer
   const handleOpenStoreExplorer = async (item = null) => {
@@ -1523,6 +1855,36 @@ export default function PriceComparatorModule({
                   <Scale className="w-4 h-4 text-amber-400" />
                   <span>🏷️ Estoy en la Tienda: Vi un Precio (Comparar y Decidir)</span>
                 </button>
+
+                {/* 4. Button: Escanear Ticket de Compra (Foto) -> Detectar productos nuevos o cambios de precio */}
+                <input
+                  type="file"
+                  ref={receiptFileInputRef}
+                  accept="image/*"
+                  className="hidden"
+                  onChange={handleReceiptPhotoUpload}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isReceiptScannerOpen) {
+                      setIsReceiptScannerOpen(false);
+                    } else {
+                      setIsReceiptScannerOpen(true);
+                      setIsExploringStores(false);
+                      setIsStoreVisitOpen(false);
+                      setIsAddingItem(false);
+                    }
+                  }}
+                  className={`py-2 px-3.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-2 cursor-pointer shadow-sm ${
+                    isReceiptScannerOpen
+                      ? 'bg-sky-500 text-[#0b0c10] border-sky-400 shadow-lg shadow-sky-500/20'
+                      : 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border-sky-500/40'
+                  }`}
+                >
+                  <Receipt className="w-4 h-4" />
+                  <span>🧾 Escanear Ticket (Foto)</span>
+                </button>
               </div>
 
               <span className="text-[10px] text-slate-400 hidden xl:inline">
@@ -1595,6 +1957,337 @@ export default function PriceComparatorModule({
           );
         })()}
       </div>
+
+      {/* ===================================================================== */}
+      {/* PANEL 0: ESCÁNER DE TICKET DE COMPRA CON IA                           */}
+      {/* ("Tomar foto al ticket y sugerir agregar producto o actualizar precio")*/}
+      {/* ===================================================================== */}
+      {isReceiptScannerOpen && (
+        <div className="bg-[#171a24] border border-sky-500/35 p-5 sm:p-6 rounded-2xl space-y-5 animate-fade-in shadow-2xl">
+          <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3.5">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2.5 rounded-xl bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                <Receipt className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base sm:text-lg font-bold text-slate-100 font-outfit">
+                  🧾 Escáner de Ticket de Compra IA — Actualizar Precios y Agregar Productos
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Sube la foto de tu ticket y la IA detectará automáticamente qué productos subieron/bajaron de precio, en qué tienda nueva compraste o qué artículos nuevos conviene agregar.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsReceiptScannerOpen(false)}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 cursor-pointer"
+              title="Cerrar escáner de ticket"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Upload Area + Store/Date Header */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center bg-[#0b0c10] border border-slate-800 rounded-xl p-4">
+            <div className="lg:col-span-5 flex items-center gap-3">
+              {receiptImage && (
+                <div className="relative w-16 h-20 rounded-lg overflow-hidden border border-sky-500/40 shrink-0">
+                  <img src={receiptImage} alt="Ticket escaneado" className="w-full h-full object-cover" />
+                </div>
+              )}
+              <div className="flex-1 space-y-1.5">
+                <button
+                  type="button"
+                  disabled={isScanningReceipt}
+                  onClick={() => receiptFileInputRef.current?.click()}
+                  className="w-full py-2.5 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-[#0b0c10] text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer transition-all shadow-lg disabled:opacity-60"
+                >
+                  {isScanningReceipt ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Leyendo Ticket con Visión IA...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Camera className="w-4 h-4" />
+                      <span>{receiptImage ? 'Subir Otro Ticket' : 'Tomar / Subir Foto del Ticket'}</span>
+                    </>
+                  )}
+                </button>
+                <p className="text-[10px] text-slate-400">
+                  Funciona con tickets de Costco, Sam&apos;s, Walmart, Aurrera, 3B, Chedraui, Soriana, Farmacias, Petco, etc.
+                </p>
+              </div>
+            </div>
+
+            <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">🏪 Tienda del Ticket</label>
+                <input
+                  type="text"
+                  list="stores-preset-list"
+                  value={receiptStoreName}
+                  onChange={(e) => handleUpdateReceiptStoreName(e.target.value)}
+                  placeholder="Ej. Costco, Walmart, Tiendas 3B..."
+                  className="w-full bg-[#171a24] border border-sky-500/30 rounded-lg py-2 px-3 text-slate-100 text-xs font-semibold focus:outline-none focus:border-sky-400"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">📅 Fecha del Ticket</label>
+                <input
+                  type="date"
+                  value={receiptDate}
+                  onChange={(e) => setReceiptDate(e.target.value)}
+                  className="w-full bg-[#171a24] border border-slate-700 rounded-lg py-2 px-3 text-slate-100 text-xs font-semibold focus:outline-none focus:border-sky-400"
+                />
+              </div>
+            </div>
+          </div>
+
+          {receiptSummaryNote && (
+            <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/25 text-xs text-sky-200 flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-sky-400 shrink-0" />
+              <span>{receiptSummaryNote}</span>
+            </div>
+          )}
+
+          {/* Suggestions Summary & Review Table */}
+          {(() => {
+            const changedCount = receiptRows.filter(r => r.suggestionType === 'price_changed').length;
+            const newStoreCount = receiptRows.filter(r => r.suggestionType === 'new_store').length;
+            const newProdCount = receiptRows.filter(r => r.suggestionType === 'new_product').length;
+            const sameCount = receiptRows.filter(r => r.suggestionType === 'same_price').length;
+            const selectedCount = receiptRows.filter(r => r.selected).length;
+
+            return (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                    <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                      💰 Precios actualizados: {changedCount}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      🏪 Nuevas tiendas: {newStoreCount}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-lg bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                      🆕 Productos nuevos: {newProdCount}
+                    </span>
+                    {sameCount > 0 && (
+                      <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700">
+                        ✅ Mismo precio: {sameCount}
+                      </span>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleAddManualReceiptRow}
+                    className="text-[11px] font-bold px-3 py-1.5 rounded-lg bg-[#0b0c10] hover:bg-slate-800 text-slate-200 border border-slate-700 cursor-pointer flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Agregar renglón del ticket</span>
+                  </button>
+                </div>
+
+                {receiptRows.length > 0 ? (
+                  <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+                    {receiptRows.map(row => {
+                      const isUp = row.priceDiff !== null && row.priceDiff > 0;
+                      const badgeMeta =
+                        row.suggestionType === 'price_changed'
+                          ? {
+                              label: isUp
+                                ? `📈 Subió +$${Math.abs(row.priceDiff).toFixed(2)} (antes $${row.previousPrice?.toFixed(2)})`
+                                : `📉 Bajó -$${Math.abs(row.priceDiff).toFixed(2)} (antes $${row.previousPrice?.toFixed(2)})`,
+                              cls: isUp
+                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                            }
+                          : row.suggestionType === 'new_store'
+                          ? {
+                              label: row.wasPendingStore
+                                ? '🏪 ¡Tienda Pendiente Verificada!'
+                                : '🏪 Agregar tienda a producto existente',
+                              cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                            }
+                          : row.suggestionType === 'same_price'
+                          ? {
+                              label: `✅ Mismo precio ($${row.previousPrice?.toFixed(2)})`,
+                              cls: 'bg-slate-800 text-slate-400 border-slate-700'
+                            }
+                          : {
+                              label: '🆕 Sugerencia: Agregar como producto nuevo',
+                              cls: 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                            };
+
+                      return (
+                        <div
+                          key={row.id}
+                          className={`p-3 rounded-xl border transition-all space-y-2.5 ${
+                            row.selected
+                              ? 'bg-[#0b0c10] border-sky-500/40'
+                              : 'bg-[#0b0c10]/50 border-slate-800/80 opacity-65'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(row.selected)}
+                                onChange={(e) => handleUpdateReceiptRowField(row.id, { selected: e.target.checked })}
+                                className="rounded border-slate-600 text-sky-400 focus:ring-sky-400"
+                              />
+                              <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${badgeMeta.cls}`}>
+                                {badgeMeta.label}
+                              </span>
+                            </label>
+
+                            <div className="flex items-center gap-2">
+                              {row.rawTicketText && (
+                                <span className="text-[10px] text-slate-500 font-mono truncate max-w-[200px]" title={row.rawTicketText}>
+                                  Ticket: &quot;{row.rawTicketText}&quot;
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setReceiptRows(prev => prev.filter(r => r.id !== row.id))}
+                                className="text-slate-500 hover:text-rose-400 cursor-pointer p-1"
+                                title="Quitar renglón"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                            <div className="sm:col-span-3">
+                              <label className="block text-[9px] text-slate-500 uppercase font-bold mb-0.5">Acción / Vincular</label>
+                              <select
+                                value={row.matchedItemId || '__NEW__'}
+                                onChange={(e) => handleUpdateReceiptRowField(row.id, { matchedItemId: e.target.value })}
+                                className="w-full bg-[#171a24] border border-slate-700 rounded-lg py-1.5 px-2 text-[11px] text-slate-200 focus:outline-none"
+                              >
+                                <option value="__NEW__">🆕 Crear Producto Nuevo</option>
+                                {safeItemsList.map(it => (
+                                  <option key={it.id} value={it.id}>
+                                    🔗 Actualizar: {it.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div className="sm:col-span-3">
+                              <label className="block text-[9px] text-slate-500 uppercase font-bold mb-0.5">Producto</label>
+                              <input
+                                type="text"
+                                value={row.name}
+                                onChange={(e) => handleUpdateReceiptRowField(row.id, { name: e.target.value })}
+                                placeholder="Nombre del producto"
+                                className="w-full bg-[#171a24] border border-slate-700 rounded-lg py-1.5 px-2 text-[11px] text-slate-100 focus:outline-none focus:border-sky-400"
+                              />
+                            </div>
+
+                            <div className="sm:col-span-2">
+                              <label className="block text-[9px] text-slate-500 uppercase font-bold mb-0.5">Marca / Variedad</label>
+                              <input
+                                type="text"
+                                value={row.variety}
+                                onChange={(e) => handleUpdateReceiptRowField(row.id, { variety: e.target.value })}
+                                placeholder="Ej. Oikos 900g"
+                                className="w-full bg-[#171a24] border border-slate-700 rounded-lg py-1.5 px-2 text-[11px] text-slate-100 focus:outline-none focus:border-sky-400"
+                              />
+                            </div>
+
+                            <div className="sm:col-span-2">
+                              <label className="block text-[9px] text-slate-500 uppercase font-bold mb-0.5">Precio ($)</label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                value={row.price}
+                                onChange={(e) => handleUpdateReceiptRowField(row.id, { price: e.target.value })}
+                                placeholder="0.00"
+                                className="w-full bg-[#171a24] border border-sky-500/30 rounded-lg py-1.5 px-2 text-[11px] text-[#e0a96d] font-bold focus:outline-none focus:border-sky-400"
+                              />
+                            </div>
+
+                            <div className="sm:col-span-2 grid grid-cols-2 gap-1">
+                              <div>
+                                <label className="block text-[9px] text-slate-500 uppercase font-bold mb-0.5">Cant.</label>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  step="any"
+                                  value={row.quantity}
+                                  onChange={(e) => handleUpdateReceiptRowField(row.id, { quantity: e.target.value })}
+                                  className="w-full bg-[#171a24] border border-slate-700 rounded-lg py-1.5 px-1.5 text-[11px] text-slate-100 focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[9px] text-slate-500 uppercase font-bold mb-0.5">Cat.</label>
+                                <select
+                                  value={row.category}
+                                  onChange={(e) => handleUpdateReceiptRowField(row.id, { category: e.target.value })}
+                                  className="w-full bg-[#171a24] border border-slate-700 rounded-lg py-1.5 px-1 text-[10px] text-slate-200 focus:outline-none"
+                                >
+                                  {categories.filter(c => c !== 'All').map(c => (
+                                    <option key={c} value={c}>{c}</option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="p-6 rounded-xl bg-[#0b0c10]/60 border border-dashed border-slate-700 text-center text-xs text-slate-400">
+                    Sube la foto de tu ticket arriba para detectar productos y cambios de precio automáticamente.
+                  </div>
+                )}
+
+                {receiptRows.length > 0 && (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-slate-800">
+                    <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={receiptMarkBought}
+                        onChange={(e) => setReceiptMarkBought(e.target.checked)}
+                        className="rounded border-slate-600 text-emerald-400 focus:ring-emerald-400"
+                      />
+                      <span>Si un producto estaba en &quot;🛒 Por Comprar / ⚠️ Ya casi&quot;, marcarlo como &quot;🏠 Ya tengo&quot;</span>
+                    </label>
+
+                    <div className="flex items-center gap-2 justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReceiptRows([]);
+                          setReceiptImage('');
+                          setReceiptSummaryNote('');
+                        }}
+                        className="px-3.5 py-2 rounded-xl border border-slate-700 hover:bg-slate-800 text-slate-300 text-xs font-bold cursor-pointer"
+                      >
+                        Limpiar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleApplyReceiptSuggestions}
+                        disabled={selectedCount === 0}
+                        className="btn-rose-gold px-5 py-2 rounded-xl text-xs font-extrabold cursor-pointer shadow-lg disabled:opacity-50 flex items-center gap-1.5"
+                      >
+                        <Check className="w-4 h-4" />
+                        <span>Aplicar {selectedCount} Sugerencia(s) al Comparador</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </div>
+      )}
 
       {/* ===================================================================== */}
       {/* PANEL 1: BUSCADOR DE SUGERENCIAS DE TIENDAS Y EQUIVALENTES            */}

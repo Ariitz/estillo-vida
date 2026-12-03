@@ -753,13 +753,39 @@ export const sanitizeNutritionList = (list) => {
   return list.map(sanitizeNutritionMeal).filter(Boolean);
 };
 
-// 11. Nutrition Profile (Metas de Pérdida de Peso & Déficit)
+// 11. Nutrition Profile (Metas de Pérdida de Peso, Déficit & Alimentos Frecuentes)
+export const sanitizeFrequentFood = (f) => {
+  if (!f || typeof f !== 'object') return null;
+  const name = safeString(f.name || f.dishName || '').trim();
+  if (!name) return null;
+
+  const rawMealType = safeString(f.mealType || 'breakfast').toLowerCase();
+  const mealType = ['breakfast', 'lunch', 'dinner', 'snack'].includes(rawMealType) ? rawMealType : 'breakfast';
+
+  return {
+    id: safeString(f.id || 'ff-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4)),
+    name,
+    mealType,
+    calories: Math.max(0, Math.round(safeNumber(f.calories, 0))),
+    protein: Math.max(0, Math.round(safeNumber(f.protein, 0))),
+    carbs: Math.max(0, Math.round(safeNumber(f.carbs, 0))),
+    fat: Math.max(0, Math.round(safeNumber(f.fat, 0))),
+    fiber: Math.max(0, Math.round(safeNumber(f.fiber, 0))),
+    notes: safeString(f.notes || ''),
+    defaultPortionLabel: safeString(f.defaultPortionLabel || '1 porción habitual')
+  };
+};
+
 export const sanitizeNutritionProfile = (p) => {
   const obj = p && typeof p === 'object' ? p : {};
 
   const activityLevel = ['sedentary', 'light', 'moderate', 'active', 'very_active'].includes(obj.activityLevel)
     ? obj.activityLevel
     : 'light';
+
+  const frequentFoods = Array.isArray(obj.frequentFoods)
+    ? obj.frequentFoods.map(sanitizeFrequentFood).filter(Boolean)
+    : [];
 
   return {
     dailyCalorieTarget: Math.max(800, Math.round(safeNumber(obj.dailyCalorieTarget, 1500))),
@@ -769,7 +795,8 @@ export const sanitizeNutritionProfile = (p) => {
     targetFiber: Math.max(10, Math.round(safeNumber(obj.targetFiber, 25))),
     activityLevel: activityLevel,
     weightGoal: safeString(obj.weightGoal || 'lose_weight'),
-    customDeficit: safeNumber(obj.customDeficit, 450)
+    customDeficit: safeNumber(obj.customDeficit, 450),
+    frequentFoods
   };
 };
 
@@ -1001,6 +1028,69 @@ export const sanitizePetTip = (t) => {
   };
 };
 
+export const sanitizePetRoutineProduct = (prod, idx = 0) => {
+  if (!prod) return null;
+  const validStatuses = ['owned', 'running_low', 'to_buy', 'to_try', 'never'];
+  if (typeof prod === 'string') {
+    const cleanName = prod.trim();
+    if (!cleanName) return null;
+    const norm = cleanName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    return {
+      id: 'petp-' + (norm.replace(/[^a-z0-9]+/g, '-').slice(0, 28) || idx),
+      name: cleanName,
+      status: 'owned',
+      notes: '',
+      manualOverride: false
+    };
+  }
+  if (typeof prod === 'object') {
+    const cleanName = safeString(prod.name || prod.title || '').trim();
+    if (!cleanName) return null;
+    const rawStatus = safeString(prod.status || 'owned').toLowerCase();
+    const status = validStatuses.includes(rawStatus) ? rawStatus : 'owned';
+    const norm = cleanName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    return {
+      id: safeString(prod.id || ('petp-' + (norm.replace(/[^a-z0-9]+/g, '-').slice(0, 28) || idx))),
+      name: cleanName,
+      status,
+      notes: safeString(prod.notes || ''),
+      manualOverride: Boolean(prod.manualOverride)
+    };
+  }
+  return null;
+};
+
+export const extractPetRoutineProductsFromText = (desc = '', title = '') => {
+  const combined = `${title || ''} ${desc || ''}`;
+  const patterns = [
+    { regex: /levotiroxina/i, name: 'Levotiroxina Sódica' },
+    { regex: /croquetas\s+senior|alimento\s+senior/i, name: 'Croquetas Senior' },
+    { regex: /alimento\s+h[uú]medo|h[uú]medo\s+tibio|lata|sobre/i, name: 'Alimento Húmedo / Lata Senior' },
+    { regex: /col[aá]geno\s+hidrolizado|col[aá]geno/i, name: 'Colágeno Hidrolizado Canino' },
+    { regex: /glucosamina|condroprotector/i, name: 'Glucosamina / Condroprotectores' },
+    { regex: /gotas\s+oft[aá]lmicas|colirio\s+oft[aá]lmico/i, name: 'Gotas Oftálmicas Lubricantes' },
+    { regex: /omega[\s-]*3/i, name: 'Omega-3 Canino (EPA/DHA)' },
+    { regex: /vitaminas/i, name: 'Complejo Vitamínico Senior' },
+    { regex: /rampa/i, name: 'Rampa / Arnés de Asistencia Auto' },
+    { regex: /cepillado|cepillo/i, name: 'Cepillo / Bálsamo de Patas' },
+    { regex: /cama\s+(?:ortop[eé]dica|viscoel[aá]stica)/i, name: 'Cama Ortopédica Viscoelástica' },
+    { regex: /bolsas\s+biodegradables|bolsitas/i, name: 'Bolsitas Sanitarias' }
+  ];
+
+  const found = [];
+  const seen = new Set();
+  for (const p of patterns) {
+    if (p.regex.test(combined)) {
+      const key = p.name.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        found.push(sanitizePetRoutineProduct({ name: p.name, status: 'owned', manualOverride: false }, found.length));
+      }
+    }
+  }
+  return found.filter(Boolean);
+};
+
 // 16. Pet Care & Senior Canine Routine (Pastor Alemán Senior - Mona)
 export const sanitizePetData = (raw) => {
   const data = (raw && typeof raw === 'object') ? raw : {};
@@ -1171,17 +1261,48 @@ export const sanitizePetData = (raw) => {
     }
   ];
 
+  const normalizePetRoutineEntry = (r) => {
+    const title = safeString(r.title || 'Actividad');
+    const desc = safeString(r.desc || '');
+    const removedList = (Array.isArray(r.removedProductNames) ? r.removedProductNames : [])
+      .map(n => safeString(n).toLowerCase().trim())
+      .filter(Boolean);
+    const removedSet = new Set(removedList);
+
+    const savedProds = Array.isArray(r.products)
+      ? r.products.map((p, idx) => sanitizePetRoutineProduct(p, idx)).filter(Boolean)
+      : [];
+
+    const extracted = extractPetRoutineProductsFromText(desc, title);
+    const mergedProds = [...savedProds];
+    for (const ext of extracted) {
+      const extKey = ext.name.toLowerCase().trim();
+      if (removedSet.has(extKey)) continue;
+      const alreadyExists = mergedProds.some(mp => {
+        const mpKey = mp.name.toLowerCase().trim();
+        return mpKey === extKey || mpKey.includes(extKey) || extKey.includes(mpKey);
+      });
+      if (!alreadyExists) {
+        mergedProds.push(ext);
+      }
+    }
+
+    return {
+      id: safeString(r.id || 'pr-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4)),
+      time: safeString(r.time || '08:00 AM'),
+      category: ['medication', 'walk', 'food', 'daycare', 'hydro', 'care', 'home'].includes(r.category) ? r.category : 'care',
+      title,
+      desc,
+      priority: ['high', 'medium', 'low'].includes(r.priority) ? r.priority : 'medium',
+      completedToday: Boolean(r.completedToday),
+      products: mergedProds,
+      removedProductNames: removedList
+    };
+  };
+
   const routine = Array.isArray(data.routine) && data.routine.length > 0
-    ? data.routine.map(r => ({
-        id: safeString(r.id || 'pr-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4)),
-        time: safeString(r.time || '08:00 AM'),
-        category: ['medication', 'walk', 'food', 'daycare', 'hydro', 'care', 'home'].includes(r.category) ? r.category : 'care',
-        title: safeString(r.title || 'Actividad'),
-        desc: safeString(r.desc || ''),
-        priority: ['high', 'medium', 'low'].includes(r.priority) ? r.priority : 'medium',
-        completedToday: Boolean(r.completedToday)
-      }))
-    : defaultRoutine;
+    ? data.routine.map(normalizePetRoutineEntry)
+    : defaultRoutine.map(normalizePetRoutineEntry);
 
   const defaultMedications = [
     {

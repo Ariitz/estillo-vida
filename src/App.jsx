@@ -1359,6 +1359,8 @@ export default function App() {
               <PetCareModule
                 petData={petData}
                 setPetData={setPetData}
+                householdItems={householdItems}
+                setHouseholdItems={setHouseholdItems}
                 showToast={showToast}
               />
             </ErrorBoundary>

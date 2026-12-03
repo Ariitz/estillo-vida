@@ -4916,3 +4916,156 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con esta estructura exacta:
 
   return generateFallbackMenuRecommendation(context);
 };
+
+// ==========================================
+// 12. RECEIPT / TICKET SCANNER FOR PRICE COMPARATOR
+// ==========================================
+
+export const analyzeReceiptImage = async (base64Data, mimeType, apiKey, existingHouseholdItems = []) => {
+  const todayStr = new Date().toISOString().split('T')[0];
+
+  if (!apiKey || !apiKey.trim()) {
+    return {
+      isFallback: true,
+      storeName: 'Supermercado',
+      purchaseDate: todayStr,
+      totalAmount: 0,
+      summaryNote: 'Configura tu Gemini API Key en "Sincronizar Nube" para leer automáticamente todos los renglones y precios de la foto del ticket. Mientras tanto puedes agregar o verificar líneas manualmente aquí.',
+      items: []
+    };
+  }
+
+  const compactInventory = (Array.isArray(existingHouseholdItems) ? existingHouseholdItems : [])
+    .slice(0, 80)
+    .map(it => ({
+      id: it.id,
+      name: it.name,
+      category: it.category,
+      subproducts: Array.isArray(it.subproducts) ? it.subproducts.slice(0, 5) : [],
+      stores: (Array.isArray(it.stores) ? it.stores : []).map(s => ({
+        store: s.storeName,
+        variety: s.variety || '',
+        price: s.price,
+        qty: s.quantity
+      }))
+    }));
+
+  const prompt = `
+Eres un sistema experto de OCR financiero y lectura de tickets de supermercado/farmacia en México (Costco, Sam's Club, Walmart, Bodega Aurrera, Tiendas 3B, Chedraui, Soriana, HEB, La Comer, City Market, Farmacias Guadalajara, Farmacia del Ahorro, Petco, OXXO, etc.).
+
+Analiza la fotografía de este TICKET DE COMPRA y extrae:
+1. Nombre normalizado de la tienda (ej. "Costco", "Sam's Club", "Walmart", "Bodega Aurrera", "Tiendas 3B", "Chedraui", "Soriana", "HEB", "Farmacias Guadalajara", "Farmacias del Ahorro", "Petco", etc.).
+2. Fecha de compra en formato YYYY-MM-DD (si no es legible, usa "${todayStr}").
+3. Cada producto comprado en el ticket (ignora líneas de subtotal, IVA, total, cambio, pago con tarjeta, descuentos vacíos o bolsas salvo que sean relevantes).
+4. Traduce las abreviaturas típicas de ticket (ej. "JAM PAV SAN RAF 250G" -> name: "Jamón", variety: "Pechuga de Pavo San Rafael 250g", quantity: 250; "PAP HIG KIRK 40R" -> name: "Papel Higiénico", variety: "Kirkland 40 rollos", quantity: 40; "YOG GRIEGO OIKOS 900G" -> name: "Yogurt Griego", variety: "Oikos Natural 900g", quantity: 900).
+5. IMPORTANTE — CRUCE CON INVENTARIO ACTUAL DE LA USUARIA:
+Aquí está el catálogo actual de productos ya registrados por la usuaria:
+${JSON.stringify(compactInventory)}
+
+Para CADA producto del ticket, verifica si corresponde a alguno de los productos ya registrados en el catálogo de arriba (aunque el ticket use abreviaturas).
+- Si SÍ corresponde a un producto existente, coloca su "id" exacto en "matchedExistingId" y usa el nombre limpio.
+- Si NO existe todavía en su catálogo, pon "matchedExistingId": null.
+
+Responde EXCLUSIVAMENTE con un objeto JSON válido con esta estructura exacta:
+{
+  "storeName": "Nombre normalizado de la tienda",
+  "purchaseDate": "YYYY-MM-DD",
+  "totalAmount": 0,
+  "summaryNote": "Resumen breve de 1 oración sobre lo detectado en el ticket.",
+  "items": [
+    {
+      "rawTicketText": "Texto tal como aparece en el ticket",
+      "name": "Nombre general limpio del producto (ej. Jamón, Yogurt Griego, Granola, Papel Higiénico, Limpiador CeraVe)",
+      "variety": "Marca / variedad / presentación exacta (ej. Oikos Natural 900g)",
+      "category": "Despensa" | "Skincare" | "Dental" | "Higiene" | "Limpieza" | "Mascota" | "Otros",
+      "price": 85.5,
+      "quantity": 1,
+      "unitLabel": "pza / g / ml / rollos",
+      "matchedExistingId": "id-del-producto-o-null"
+    }
+  ]
+}
+`;
+
+  const models = ['gemini-flash-latest', 'gemini-3.5-flash', 'gemini-flash-lite-latest'];
+  let lastError = null;
+
+  for (const model of models) {
+    try {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey.trim()}`;
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: prompt },
+                {
+                  inline_data: {
+                    mime_type: mimeType || 'image/jpeg',
+                    data: base64Data
+                  }
+                }
+              ]
+            }
+          ],
+          generationConfig: {
+            response_mime_type: 'application/json',
+            temperature: 0.15
+          }
+        })
+      });
+
+      if (!response.ok) {
+        const errJson = await response.json().catch(() => ({}));
+        throw new Error(errJson.error?.message || `HTTP ${response.status}`);
+      }
+
+      const data = await response.json();
+      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!rawText) throw new Error('Respuesta vacía al leer ticket.');
+
+      let cleaned = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      if (jsonMatch) cleaned = jsonMatch[0];
+
+      const parsed = JSON.parse(cleaned);
+      const parsedItems = Array.isArray(parsed.items) ? parsed.items : [];
+      const validCategories = ['Despensa', 'Skincare', 'Dental', 'Higiene', 'Limpieza', 'Mascota', 'Otros'];
+
+      return {
+        isFallback: false,
+        storeName: String(parsed.storeName || 'Supermercado').trim(),
+        purchaseDate: /^\d{4}-\d{2}-\d{2}$/.test(String(parsed.purchaseDate || '')) ? parsed.purchaseDate : todayStr,
+        totalAmount: Number(parsed.totalAmount) || 0,
+        summaryNote: String(parsed.summaryNote || `Se detectaron ${parsedItems.length} producto(s) en tu ticket.`),
+        items: parsedItems
+          .filter(it => it && (it.name || it.rawTicketText) && Number(it.price) > 0)
+          .map((it, idx) => ({
+            id: `rcpt-${Date.now()}-${idx}`,
+            rawTicketText: String(it.rawTicketText || it.name || '').trim(),
+            name: String(it.name || it.rawTicketText || 'Producto').trim(),
+            variety: String(it.variety || '').trim(),
+            category: validCategories.includes(it.category) ? it.category : 'Despensa',
+            price: Number(it.price) || 0,
+            quantity: Math.max(1, Number(it.quantity) || 1),
+            unitLabel: String(it.unitLabel || 'pza').trim(),
+            matchedExistingId: it.matchedExistingId && it.matchedExistingId !== 'null' ? String(it.matchedExistingId) : null
+          }))
+      };
+    } catch (err) {
+      console.warn(`Receipt analysis with ${model} failed:`, err.message);
+      lastError = err;
+    }
+  }
+
+  return {
+    isFallback: true,
+    storeName: 'Supermercado',
+    purchaseDate: todayStr,
+    totalAmount: 0,
+    summaryNote: `No se pudo leer el ticket automáticamente (${lastError?.message || 'revisa tu conexión o API Key'}). Puedes agregar o verificar renglones manualmente abajo.`,
+    items: []
+  };
+};

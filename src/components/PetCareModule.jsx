@@ -28,7 +28,9 @@ import {
   Info,
   ChevronRight,
   HelpCircle,
-  ExternalLink
+  ExternalLink,
+  ShoppingCart,
+  Package
 } from 'lucide-react';
 import {
   getLocalDateString,
@@ -39,11 +41,21 @@ import {
   calculateNextDueDate,
   getDaysDifference
 } from '../utils/dateUtils';
-import { safeNumber, safeString, sanitizePetData, defaultBiomechanicalTips, sanitizePetTip } from '../utils/sanitizers';
+import {
+  safeNumber,
+  safeString,
+  sanitizePetData,
+  defaultBiomechanicalTips,
+  sanitizePetTip,
+  sanitizePetRoutineProduct,
+  extractPetRoutineProductsFromText
+} from '../utils/sanitizers';
 
 export default function PetCareModule({
   petData,
   setPetData,
+  householdItems = [],
+  setHouseholdItems,
   showToast
 }) {
   // Pet name resolution (default to Mona, migrate away from Kira)
@@ -96,8 +108,18 @@ export default function PetCareModule({
     category: 'care',
     title: '',
     desc: '',
-    priority: 'medium'
+    priority: 'medium',
+    products: []
   });
+  const [newRoutineProdDraft, setNewRoutineProdDraft] = useState('');
+  const [newRoutineProdStatus, setNewRoutineProdStatus] = useState('owned');
+  const [editRoutineProdDraft, setEditRoutineProdDraft] = useState('');
+  const [editRoutineProdStatus, setEditRoutineProdStatus] = useState('owned');
+
+  // Inline product adder on routine cards
+  const [inlineAddProdRoutineId, setInlineAddProdRoutineId] = useState(null);
+  const [inlineProdName, setInlineProdName] = useState('');
+  const [inlineProdStatus, setInlineProdStatus] = useState('to_buy');
 
   const [newWalkLog, setNewWalkLog] = useState({
     date: todayStr,
@@ -152,17 +174,217 @@ export default function PetCareModule({
     notes: petData?.profile?.notes || ''
   }));
 
-  // Helper updater
+  // Helper updater with immediate localStorage persistence
   const updatePetData = (updater) => {
     setPetData((prev) => {
       const sanitizedPrev = sanitizePetData(prev);
       const updated = typeof updater === 'function' ? updater(sanitizedPrev) : updater;
-      return sanitizePetData(updated);
+      const finalSanitized = sanitizePetData(updated);
+      try {
+        localStorage.setItem('aura-pet-data', JSON.stringify(finalSanitized));
+        localStorage.setItem('aura-last-updated', Date.now().toString());
+      } catch (e) {
+        console.warn('Could not persist petData immediately:', e);
+      }
+      return finalSanitized;
     });
   };
 
+  // Sync a pet product status with Comparador de Precios / Alacena (householdItems)
+  const syncPetProductWithHousehold = (prodName, nextStatus) => {
+    if (!prodName || typeof setHouseholdItems !== 'function') return;
+    const cleanName = String(prodName).trim();
+    if (!cleanName) return;
+
+    const norm = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const targetNorm = norm(cleanName);
+    const verdictMap = {
+      owned: 'yes',
+      running_low: 'running_low',
+      to_buy: 'need_to_buy',
+      to_try: 'maybe',
+      never: 'no'
+    };
+    const mappedVerdict = verdictMap[nextStatus] || 'yes';
+    const notesByStatus = {
+      running_low: `Producto de rutina de ${petName} (Ya casi se acaba).`,
+      to_buy: `Producto de rutina de ${petName} (Falta comprar).`,
+      to_try: `Producto de rutina de ${petName} (Por probar).`
+    };
+
+    setHouseholdItems((prev) => {
+      const list = Array.isArray(prev) ? prev : [];
+      const existingIdx = list.findIndex((h) => {
+        if (!h || !h.name) return false;
+        const hn = norm(h.name);
+        return hn === targetNorm || hn.includes(targetNorm) || targetNorm.includes(hn);
+      });
+
+      let nextList;
+      if (existingIdx >= 0) {
+        nextList = list.map((h, i) =>
+          i === existingIdx ? { ...h, repurchaseVerdict: mappedVerdict } : h
+        );
+      } else if (nextStatus === 'to_buy' || nextStatus === 'running_low' || nextStatus === 'to_try') {
+        const displayName = cleanName.toLowerCase().includes(petName.toLowerCase())
+          ? cleanName
+          : `${cleanName} (${petName})`;
+        nextList = [
+          ...list,
+          {
+            id: 'item-pet-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
+            name: displayName,
+            category: 'Mascota',
+            stores: [],
+            pendingStores: [],
+            subproducts: [],
+            favoriteVariety: '',
+            varietyOpinions: {},
+            preferredStore: '',
+            repurchaseVerdict: mappedVerdict,
+            notes: notesByStatus[nextStatus] || `Producto para ${petName}.`
+          }
+        ];
+      } else {
+        return list;
+      }
+
+      try {
+        localStorage.setItem('aura-household', JSON.stringify(nextList));
+        localStorage.setItem('aura-last-updated', Date.now().toString());
+      } catch (e) {
+        console.warn('Could not persist synced pet household item:', e);
+      }
+      return nextList;
+    });
+  };
+
+  // Update status of a product inside a pet routine item
+  const handleSetPetProductStatus = (routineItemId, productId, nextStatus, explicitName = '') => {
+    const safeRoutine = sanitizePetData(petData).routine || [];
+    const targetRoutine = safeRoutine.find(r => r.id === routineItemId);
+    const targetProd = (targetRoutine?.products || []).find(p => p.id === productId);
+    const resolvedName = String(explicitName || targetProd?.name || '').trim();
+
+    updatePetData((prev) => ({
+      ...prev,
+      routine: prev.routine.map((r) => {
+        if (r.id !== routineItemId) return r;
+        const prods = Array.isArray(r.products) ? r.products : [];
+        let matched = false;
+        const updatedProds = prods.map((p) => {
+          if (p.id === productId || (resolvedName && p.name.toLowerCase().trim() === resolvedName.toLowerCase())) {
+            matched = true;
+            return { ...p, status: nextStatus, manualOverride: true };
+          }
+          return p;
+        });
+        if (!matched && resolvedName) {
+          updatedProds.push(
+            sanitizePetRoutineProduct({
+              id: productId || ('petp-' + Date.now()),
+              name: resolvedName,
+              status: nextStatus,
+              manualOverride: true
+            })
+          );
+        }
+        return { ...r, products: updatedProds };
+      })
+    }));
+
+    if (resolvedName) {
+      syncPetProductWithHousehold(resolvedName, nextStatus);
+      const statusLabels = {
+        owned: '✅ Ya lo tengo en casa',
+        running_low: '⚠️ Ya casi se acaba (sincronizado con Compras)',
+        to_buy: '🛒 Falta comprar (sincronizado con Compras)',
+        to_try: '🧪 Por probar (guardado en Compras / Por Probar)',
+        never: '🚫 No volver a usar'
+      };
+      if (showToast) {
+        showToast('info', `${petName}: ${resolvedName}`, statusLabels[nextStatus] || 'Estado actualizado');
+      }
+    }
+  };
+
+  // Add inline product to a pet routine card
+  const handleAddInlinePetProduct = (routineItemId) => {
+    const cleanName = inlineProdName.trim();
+    if (!cleanName) return;
+
+    const newProd = sanitizePetRoutineProduct({
+      id: 'petp-' + Date.now(),
+      name: cleanName,
+      status: inlineProdStatus,
+      manualOverride: true
+    });
+
+    updatePetData((prev) => ({
+      ...prev,
+      routine: prev.routine.map((r) => {
+        if (r.id !== routineItemId) return r;
+        const currentProds = Array.isArray(r.products) ? r.products : [];
+        const existingIdx = currentProds.findIndex(
+          p => p.name.toLowerCase().trim() === cleanName.toLowerCase()
+        );
+        const nextProds = existingIdx >= 0
+          ? currentProds.map((p, i) => (i === existingIdx ? { ...p, status: inlineProdStatus, manualOverride: true } : p))
+          : [...currentProds, newProd];
+        const nextRemoved = (Array.isArray(r.removedProductNames) ? r.removedProductNames : [])
+          .filter(n => n !== cleanName.toLowerCase());
+        return {
+          ...r,
+          products: nextProds.filter(Boolean),
+          removedProductNames: nextRemoved
+        };
+      })
+    }));
+
+    syncPetProductWithHousehold(cleanName, inlineProdStatus);
+    if (showToast) {
+      showToast('success', '🐾 Producto Agregado', `"${cleanName}" añadido a la rutina de ${petName}.`);
+    }
+    setInlineProdName('');
+    setInlineProdStatus('to_buy');
+    setInlineAddProdRoutineId(null);
+  };
+
+  // Remove a product from a pet routine card
+  const handleRemovePetProduct = (routineItemId, prod) => {
+    if (!prod) return;
+    updatePetData((prev) => ({
+      ...prev,
+      routine: prev.routine.map((r) => {
+        if (r.id !== routineItemId) return r;
+        const nextProds = (Array.isArray(r.products) ? r.products : []).filter(
+          p => p.id !== prod.id && p.name.toLowerCase().trim() !== String(prod.name || '').toLowerCase().trim()
+        );
+        const prevRemoved = Array.isArray(r.removedProductNames) ? r.removedProductNames : [];
+        const key = String(prod.name || '').toLowerCase().trim();
+        return {
+          ...r,
+          products: nextProds,
+          removedProductNames: key ? Array.from(new Set([...prevRemoved, key])) : prevRemoved
+        };
+      })
+    }));
+    if (showToast) {
+      showToast('info', 'Producto Quitado', `Se quitó "${prod.name}" de esta actividad de ${petName}.`);
+    }
+  };
+
   // Quick Stats & Calculations
-  const routineItems = petData?.routine || [];
+  const sanitizedPet = useMemo(() => sanitizePetData(petData), [petData]);
+  const routineItems = sanitizedPet.routine || [];
   const completedRoutineCount = routineItems.filter(r => r.completedToday).length;
   const routineProgressPct = routineItems.length > 0
     ? Math.round((completedRoutineCount / routineItems.length) * 100)
@@ -207,6 +429,7 @@ export default function PetCareModule({
     e.preventDefault();
     if (!editingRoutineItem) return;
 
+    const editedProds = Array.isArray(editingRoutineItem.products) ? editingRoutineItem.products : [];
     updatePetData((prev) => ({
       ...prev,
       routine: prev.routine.map(r => r.id === editingRoutineItem.id ? {
@@ -215,11 +438,19 @@ export default function PetCareModule({
         category: editingRoutineItem.category,
         title: editingRoutineItem.title.trim(),
         desc: editingRoutineItem.desc.trim(),
-        priority: editingRoutineItem.priority
+        priority: editingRoutineItem.priority,
+        products: editedProds
       } : r)
     }));
 
+    editedProds.forEach(p => {
+      if (p.status === 'to_buy' || p.status === 'running_low' || p.status === 'to_try') {
+        syncPetProductWithHousehold(p.name, p.status);
+      }
+    });
+
     setEditingRoutineItem(null);
+    setEditRoutineProdDraft('');
     if (showToast) showToast('success', 'Actividad Actualizada', 'Los cambios en la rutina han sido guardados.');
   };
 
@@ -228,6 +459,14 @@ export default function PetCareModule({
     e.preventDefault();
     if (!newRoutineItem.title.trim()) return;
 
+    const extracted = extractPetRoutineProductsFromText(newRoutineItem.desc, newRoutineItem.title);
+    const manualProds = Array.isArray(newRoutineItem.products) ? [...newRoutineItem.products] : [];
+    extracted.forEach(ext => {
+      if (!manualProds.some(p => p.name.toLowerCase().trim() === ext.name.toLowerCase().trim())) {
+        manualProds.push(ext);
+      }
+    });
+
     const item = {
       id: 'pr-' + Date.now(),
       time: newRoutineItem.time.trim() || '08:00 AM',
@@ -235,7 +474,9 @@ export default function PetCareModule({
       title: newRoutineItem.title.trim(),
       desc: newRoutineItem.desc.trim(),
       priority: newRoutineItem.priority,
-      completedToday: false
+      completedToday: false,
+      products: manualProds,
+      removedProductNames: []
     };
 
     updatePetData((prev) => ({
@@ -243,13 +484,22 @@ export default function PetCareModule({
       routine: [...prev.routine, item]
     }));
 
+    manualProds.forEach(p => {
+      if (p.status === 'to_buy' || p.status === 'running_low' || p.status === 'to_try') {
+        syncPetProductWithHousehold(p.name, p.status);
+      }
+    });
+
     setNewRoutineItem({
       time: '08:00 AM',
       category: 'care',
       title: '',
       desc: '',
-      priority: 'medium'
+      priority: 'medium',
+      products: []
     });
+    setNewRoutineProdDraft('');
+    setNewRoutineProdStatus('owned');
     setShowAddRoutineModal(false);
     if (showToast) showToast('success', 'Actividad Agregada', `${item.title} añadida a la rutina diaria.`);
   };
@@ -727,9 +977,34 @@ export default function PetCareModule({
     if (showToast) showToast('success', 'Eliminado', `"${tipTitle}" retirado de la guía.`);
   };
 
+  // Pet routine product summaries (for shopping / running low / to try alerts & filters)
+  const petProductAlerts = useMemo(() => {
+    const toBuy = [];
+    const runningLow = [];
+    const toTry = [];
+    routineItems.forEach((r) => {
+      (Array.isArray(r.products) ? r.products : []).forEach((p) => {
+        const entry = { ...p, routineId: r.id, routineTitle: r.title, routineTime: r.time };
+        if (p.status === 'to_buy') toBuy.push(entry);
+        else if (p.status === 'running_low') runningLow.push(entry);
+        else if (p.status === 'to_try') toTry.push(entry);
+      });
+    });
+    return { toBuy, runningLow, toTry };
+  }, [routineItems]);
+
   // Filtered routine list
   const filteredRoutine = useMemo(() => {
     if (routineFilter === 'all') return routineItems;
+    if (routineFilter === 'prod_to_buy') {
+      return routineItems.filter(r => (r.products || []).some(p => p.status === 'to_buy'));
+    }
+    if (routineFilter === 'prod_running_low') {
+      return routineItems.filter(r => (r.products || []).some(p => p.status === 'running_low'));
+    }
+    if (routineFilter === 'prod_to_try') {
+      return routineItems.filter(r => (r.products || []).some(p => p.status === 'to_try'));
+    }
     return routineItems.filter(r => r.category === routineFilter);
   }, [routineItems, routineFilter]);
 
@@ -994,6 +1269,77 @@ export default function PetCareModule({
             </div>
           </div>
 
+          {/* PET PRODUCTS ATTENTION SUMMARY BANNER (Por Comprar / Casi se acaban / Por Probar) */}
+          {(petProductAlerts.toBuy.length > 0 || petProductAlerts.runningLow.length > 0 || petProductAlerts.toTry.length > 0) && (
+            <div className="p-4 rounded-2xl bg-[#171a24] border border-amber-500/30 space-y-2.5 shadow-lg">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-extrabold text-amber-300 flex items-center gap-1.5">
+                  <ShoppingCart className="w-4 h-4 text-amber-400" />
+                  <span>📦 Productos de la Rutina de {petName} por Atender</span>
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  Sincronizados automáticamente con Comparador de Precios / Compras (Mascota)
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {petProductAlerts.toBuy.map((p) => (
+                  <div key={`alert-buy-${p.routineId}-${p.id}`} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/35 text-[11px] text-amber-100">
+                    <span>🛒</span>
+                    <span className="font-bold">{p.name}</span>
+                    <span className="text-[9px] text-amber-300/80">({p.routineTime})</span>
+                    <button
+                      type="button"
+                      onClick={() => handleSetPetProductStatus(p.routineId, p.id, 'owned', p.name)}
+                      className="ml-1 px-1.5 py-0.5 rounded bg-emerald-500/25 hover:bg-emerald-500/40 text-emerald-200 text-[9px] font-bold cursor-pointer"
+                      title="Marcar como ya comprado / en casa"
+                    >
+                      ✅ Ya lo tengo
+                    </button>
+                  </div>
+                ))}
+                {petProductAlerts.runningLow.map((p) => (
+                  <div key={`alert-low-${p.routineId}-${p.id}`} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-orange-500/15 border border-orange-500/35 text-[11px] text-orange-100">
+                    <span>⚠️</span>
+                    <span className="font-bold">{p.name}</span>
+                    <span className="text-[9px] text-orange-300/80">Casi se acaba</span>
+                    <button
+                      type="button"
+                      onClick={() => handleSetPetProductStatus(p.routineId, p.id, 'to_buy', p.name)}
+                      className="ml-0.5 px-1.5 py-0.5 rounded bg-amber-500/25 hover:bg-amber-500/40 text-amber-200 text-[9px] font-bold cursor-pointer"
+                      title="Pasar a Por Comprar"
+                    >
+                      🛒 Comprar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSetPetProductStatus(p.routineId, p.id, 'owned', p.name)}
+                      className="px-1.5 py-0.5 rounded bg-emerald-500/25 hover:bg-emerald-500/40 text-emerald-200 text-[9px] font-bold cursor-pointer"
+                      title="Marcar como surtido"
+                    >
+                      ✅
+                    </button>
+                  </div>
+                ))}
+                {petProductAlerts.toTry.map((p) => (
+                  <div key={`alert-try-${p.routineId}-${p.id}`} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-violet-500/15 border border-violet-500/35 text-[11px] text-violet-100">
+                    <span>🧪</span>
+                    <span className="font-bold">{p.name}</span>
+                    <span className="text-[9px] text-violet-300/80">Por probar</span>
+                    <button
+                      type="button"
+                      onClick={() => handleSetPetProductStatus(p.routineId, p.id, 'owned', p.name)}
+                      className="ml-1 px-1.5 py-0.5 rounded bg-emerald-500/25 hover:bg-emerald-500/40 text-emerald-200 text-[9px] font-bold cursor-pointer"
+                      title="Marcar como ya en uso"
+                    >
+                      ✅ Ya lo usa
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* FILTERS */}
           <div className="flex items-center gap-2 overflow-x-auto pb-1 text-xs font-semibold">
             {[
@@ -1002,12 +1348,15 @@ export default function PetCareModule({
               { id: 'walk', label: '🐾 Paseos' },
               { id: 'food', label: '🍲 Alimentación' },
               { id: 'daycare', label: '🚐 Guardería' },
-              { id: 'home', label: '🏡 Descanso / Casa' }
+              { id: 'home', label: '🏡 Descanso / Casa' },
+              { id: 'prod_to_buy', label: `🛒 Falta comprar (${petProductAlerts.toBuy.length})` },
+              { id: 'prod_running_low', label: `⚠️ Casi se acaban (${petProductAlerts.runningLow.length})` },
+              { id: 'prod_to_try', label: `🧪 Por probar (${petProductAlerts.toTry.length})` }
             ].map(f => (
               <button
                 key={f.id}
                 onClick={() => setRoutineFilter(f.id)}
-                className={`px-3 py-1.5 rounded-lg border transition-all cursor-pointer ${
+                className={`px-3 py-1.5 rounded-lg border transition-all cursor-pointer whitespace-nowrap ${
                   routineFilter === f.id
                     ? 'bg-[#171a24] text-[#e0a96d] border-[#e0a96d]/40 shadow-sm'
                     : 'bg-[#11131a] text-slate-400 border-slate-800 hover:text-slate-200'
@@ -1022,6 +1371,8 @@ export default function PetCareModule({
           <div className="space-y-3">
             {filteredRoutine.map((item) => {
               const isCompleted = Boolean(item.completedToday);
+              const itemProducts = Array.isArray(item.products) ? item.products : [];
+
               return (
                 <div
                   key={item.id}
@@ -1032,7 +1383,7 @@ export default function PetCareModule({
                   }`}
                 >
                   <div className="flex items-start justify-between gap-4">
-                    <div className="flex items-start gap-3.5 flex-1">
+                    <div className="flex items-start gap-3.5 flex-1 min-w-0">
                       <button
                         onClick={() => handleToggleRoutineItem(item.id)}
                         className={`mt-0.5 w-6 h-6 rounded-lg flex items-center justify-center border transition-all cursor-pointer shrink-0 ${
@@ -1045,7 +1396,7 @@ export default function PetCareModule({
                         <Check className="w-4 h-4 stroke-[3]" />
                       </button>
 
-                      <div className="space-y-1 flex-1">
+                      <div className="space-y-1.5 flex-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs font-black font-mono text-[#e0a96d] bg-[#e0a96d]/10 px-2 py-0.5 rounded-md border border-[#e0a96d]/20">
                             {item.time}
@@ -1064,12 +1415,187 @@ export default function PetCareModule({
                             {item.desc}
                           </p>
                         )}
+
+                        {/* Pet Routine Products Row (Owned / Running Low / To Buy / To Try / Never + Inline Adder) */}
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          {itemProducts.map((prod) => {
+                            const st = prod.status || 'owned';
+                            const badgeMeta =
+                              st === 'to_buy'
+                                ? { icon: '🛒', label: 'Falta comprar', cls: 'bg-amber-950/60 border-amber-400/50 text-amber-100' }
+                                : st === 'running_low'
+                                ? { icon: '⚠️', label: 'Ya casi se acaba', cls: 'bg-orange-950/60 border-orange-400/50 text-orange-100' }
+                                : st === 'to_try'
+                                ? { icon: '🧪', label: 'Por probar', cls: 'bg-violet-950/60 border-violet-400/50 text-violet-100' }
+                                : st === 'never'
+                                ? { icon: '🚫', label: 'No volver a usar', cls: 'bg-rose-950/60 border-rose-500/50 text-rose-200' }
+                                : { icon: '✅', label: 'Ya lo tengo', cls: 'bg-emerald-950/45 border-emerald-500/40 text-emerald-100' };
+
+                            return (
+                              <span
+                                key={prod.id}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] leading-tight transition-all ${badgeMeta.cls}`}
+                              >
+                                <span className={`font-semibold ${st === 'never' ? 'line-through text-rose-300/80' : ''}`}>
+                                  {prod.name}
+                                </span>
+                                <span
+                                  className="text-[9.5px] font-bold px-1 rounded bg-black/30"
+                                  title={`Estado actual: ${badgeMeta.label}`}
+                                >
+                                  {badgeMeta.icon} {badgeMeta.label}
+                                </span>
+                                <span className="inline-flex items-center gap-0.5 pl-1 border-l border-white/15">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleSetPetProductStatus(item.id, prod.id, 'owned', prod.name);
+                                    }}
+                                    title="✅ Ya lo tengo"
+                                    className={`px-0.5 rounded text-[10px] cursor-pointer transition-all ${
+                                      st === 'owned' ? 'bg-emerald-500/35 ring-1 ring-emerald-400/60' : 'opacity-45 hover:opacity-100'
+                                    }`}
+                                  >
+                                    ✅
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleSetPetProductStatus(item.id, prod.id, 'running_low', prod.name);
+                                    }}
+                                    title="⚠️ Ya casi se acaba"
+                                    className={`px-0.5 rounded text-[10px] cursor-pointer transition-all ${
+                                      st === 'running_low' ? 'bg-orange-500/35 ring-1 ring-orange-400/60' : 'opacity-45 hover:opacity-100'
+                                    }`}
+                                  >
+                                    ⚠️
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleSetPetProductStatus(item.id, prod.id, 'to_buy', prod.name);
+                                    }}
+                                    title="🛒 Falta comprar (sincroniza con Compras)"
+                                    className={`px-0.5 rounded text-[10px] cursor-pointer transition-all ${
+                                      st === 'to_buy' ? 'bg-amber-500/35 ring-1 ring-amber-400/60' : 'opacity-45 hover:opacity-100'
+                                    }`}
+                                  >
+                                    🛒
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleSetPetProductStatus(item.id, prod.id, 'to_try', prod.name);
+                                    }}
+                                    title="🧪 Por probar"
+                                    className={`px-0.5 rounded text-[10px] cursor-pointer transition-all ${
+                                      st === 'to_try' ? 'bg-violet-500/35 ring-1 ring-violet-400/60' : 'opacity-45 hover:opacity-100'
+                                    }`}
+                                  >
+                                    🧪
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleSetPetProductStatus(item.id, prod.id, 'never', prod.name);
+                                    }}
+                                    title="🚫 No volver a usar"
+                                    className={`px-0.5 rounded text-[10px] cursor-pointer transition-all ${
+                                      st === 'never' ? 'bg-rose-500/35 ring-1 ring-rose-400/60' : 'opacity-45 hover:opacity-100'
+                                    }`}
+                                  >
+                                    🚫
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleRemovePetProduct(item.id, prod);
+                                    }}
+                                    title={`Quitar "${prod.name}"`}
+                                    className="text-slate-400 hover:text-rose-300 pl-0.5 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-2.5 h-2.5" />
+                                  </button>
+                                </span>
+                              </span>
+                            );
+                          })}
+
+                          {inlineAddProdRoutineId === item.id ? (
+                            <div className="inline-flex flex-wrap items-center gap-1 bg-[#171a24] border border-[#e0a96d]/40 rounded-lg p-1">
+                              <input
+                                type="text"
+                                value={inlineProdName}
+                                onChange={(e) => setInlineProdName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    handleAddInlinePetProduct(item.id);
+                                  } else if (e.key === 'Escape') {
+                                    setInlineAddProdRoutineId(null);
+                                  }
+                                }}
+                                placeholder="Producto de Mona..."
+                                className="bg-[#0b0c10] border border-slate-700 rounded px-2 py-0.5 text-[11px] text-slate-100 w-36 focus:outline-none focus:border-[#e0a96d]"
+                                autoFocus
+                              />
+                              <select
+                                value={inlineProdStatus}
+                                onChange={(e) => setInlineProdStatus(e.target.value)}
+                                className="bg-[#0b0c10] border border-slate-700 rounded px-1.5 py-0.5 text-[10px] text-slate-200 cursor-pointer"
+                              >
+                                <option value="owned">✅ Ya lo tengo</option>
+                                <option value="running_low">⚠️ Ya casi se acaba</option>
+                                <option value="to_buy">🛒 Falta comprar</option>
+                                <option value="to_try">🧪 Por probar</option>
+                                <option value="never">🚫 No usar</option>
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => handleAddInlinePetProduct(item.id)}
+                                className="bg-[#e0a96d] text-[#0b0c10] font-bold text-[10px] px-2 py-0.5 rounded cursor-pointer"
+                              >
+                                Guardar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setInlineAddProdRoutineId(null);
+                                  setInlineProdName('');
+                                }}
+                                className="text-slate-400 hover:text-slate-200 px-1 text-xs cursor-pointer"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInlineAddProdRoutineId(item.id);
+                                setInlineProdName('');
+                                setInlineProdStatus('to_buy');
+                              }}
+                              className="text-[10px] font-semibold text-slate-400 hover:text-[#e0a96d] bg-[#171a24]/70 hover:bg-[#171a24] border border-dashed border-slate-700 hover:border-[#e0a96d]/40 px-2 py-0.5 rounded-lg transition-all cursor-pointer flex items-center gap-1"
+                              title={`Agregar un producto o suplemento a "${item.title}"`}
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>Producto</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
 
                     <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-all shrink-0">
                       <button
-                        onClick={() => setEditingRoutineItem({ ...item })}
+                        onClick={() => setEditingRoutineItem({ ...item, products: Array.isArray(item.products) ? [...item.products] : [] })}
                         className="text-slate-400 hover:text-[#e0a96d] p-1.5 rounded-lg hover:bg-slate-800/80 transition-all cursor-pointer"
                         title="Editar actividad"
                       >
@@ -1920,6 +2446,83 @@ export default function PetCareModule({
                 />
               </div>
 
+              {/* Products for new pet routine item */}
+              <div className="space-y-2 pt-1 border-t border-slate-800">
+                <label className="text-slate-300 font-semibold block">Productos / Suplementos de este paso (Opcional):</label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={newRoutineProdDraft}
+                    onChange={(e) => setNewRoutineProdDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && newRoutineProdDraft.trim()) {
+                        e.preventDefault();
+                        const pObj = sanitizePetRoutineProduct({
+                          id: 'petp-' + Date.now(),
+                          name: newRoutineProdDraft.trim(),
+                          status: newRoutineProdStatus,
+                          manualOverride: true
+                        });
+                        setNewRoutineItem(prev => ({
+                          ...prev,
+                          products: [...(prev.products || []), pObj].filter(Boolean)
+                        }));
+                        setNewRoutineProdDraft('');
+                      }
+                    }}
+                    placeholder="Ej. Croquetas Senior, Bálsamo de patas..."
+                    className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#11131a] border border-slate-700 text-slate-100 focus:border-[#e0a96d] outline-none text-xs"
+                  />
+                  <select
+                    value={newRoutineProdStatus}
+                    onChange={(e) => setNewRoutineProdStatus(e.target.value)}
+                    className="px-2 py-1.5 rounded-lg bg-[#11131a] border border-slate-700 text-slate-200 text-[11px] cursor-pointer"
+                  >
+                    <option value="owned">✅ Lo tengo</option>
+                    <option value="running_low">⚠️ Casi se acaba</option>
+                    <option value="to_buy">🛒 Falta comprar</option>
+                    <option value="to_try">🧪 Por probar</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newRoutineProdDraft.trim()) return;
+                      const pObj = sanitizePetRoutineProduct({
+                        id: 'petp-' + Date.now(),
+                        name: newRoutineProdDraft.trim(),
+                        status: newRoutineProdStatus,
+                        manualOverride: true
+                      });
+                      setNewRoutineItem(prev => ({
+                        ...prev,
+                        products: [...(prev.products || []), pObj].filter(Boolean)
+                      }));
+                      setNewRoutineProdDraft('');
+                    }}
+                    className="px-2.5 rounded-lg bg-[#e0a96d]/20 text-[#e0a96d] border border-[#e0a96d]/35 font-bold cursor-pointer"
+                  >
+                    +
+                  </button>
+                </div>
+                {Array.isArray(newRoutineItem.products) && newRoutineItem.products.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {newRoutineItem.products.map(p => (
+                      <span key={p.id} className="inline-flex items-center gap-1 bg-[#11131a] border border-slate-700 px-2 py-0.5 rounded-lg text-[10px] text-slate-200">
+                        <span>{p.status === 'to_buy' ? '🛒' : p.status === 'running_low' ? '⚠️' : p.status === 'to_try' ? '🧪' : '✅'}</span>
+                        <span>{p.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => setNewRoutineItem(prev => ({ ...prev, products: prev.products.filter(x => x.id !== p.id) }))}
+                          className="text-slate-400 hover:text-rose-400 ml-0.5 cursor-pointer"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div className="flex justify-end gap-3 pt-2">
                 <button
                   type="button"
@@ -1943,7 +2546,7 @@ export default function PetCareModule({
       {/* MODAL: EDITAR ACTIVIDAD DE RUTINA */}
       {editingRoutineItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0b0c10]/80 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-3xl bg-[#171a24] border border-[#e0a96d]/30 p-6 space-y-5 shadow-2xl">
+          <div className="w-full max-w-md rounded-3xl bg-[#171a24] border border-[#e0a96d]/30 p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
                 <Edit3 className="w-5 h-5 text-[#e0a96d]" /> Editar Actividad de Rutina
@@ -2002,6 +2605,118 @@ export default function PetCareModule({
                   onChange={(e) => setEditingRoutineItem({ ...editingRoutineItem, desc: e.target.value })}
                   className="w-full px-3 py-2 rounded-xl bg-[#11131a] border border-slate-700 text-slate-100 focus:border-[#e0a96d] outline-none h-20 resize-none"
                 />
+              </div>
+
+              {/* Products inside Edit Routine Modal */}
+              <div className="space-y-2 pt-1 border-t border-slate-800">
+                <label className="text-slate-300 font-semibold block">Productos de esta actividad:</label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={editRoutineProdDraft}
+                    onChange={(e) => setEditRoutineProdDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && editRoutineProdDraft.trim()) {
+                        e.preventDefault();
+                        const pObj = sanitizePetRoutineProduct({
+                          id: 'petp-' + Date.now(),
+                          name: editRoutineProdDraft.trim(),
+                          status: editRoutineProdStatus,
+                          manualOverride: true
+                        });
+                        setEditingRoutineItem(prev => ({
+                          ...prev,
+                          products: [...(prev.products || []), pObj].filter(Boolean)
+                        }));
+                        setEditRoutineProdDraft('');
+                      }
+                    }}
+                    placeholder="Agregar producto..."
+                    className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#11131a] border border-slate-700 text-slate-100 focus:border-[#e0a96d] outline-none text-xs"
+                  />
+                  <select
+                    value={editRoutineProdStatus}
+                    onChange={(e) => setEditRoutineProdStatus(e.target.value)}
+                    className="px-2 py-1.5 rounded-lg bg-[#11131a] border border-slate-700 text-slate-200 text-[11px] cursor-pointer"
+                  >
+                    <option value="owned">✅ Lo tengo</option>
+                    <option value="running_low">⚠️ Casi se acaba</option>
+                    <option value="to_buy">🛒 Falta comprar</option>
+                    <option value="to_try">🧪 Por probar</option>
+                    <option value="never">🚫 No usar</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!editRoutineProdDraft.trim()) return;
+                      const pObj = sanitizePetRoutineProduct({
+                        id: 'petp-' + Date.now(),
+                        name: editRoutineProdDraft.trim(),
+                        status: editRoutineProdStatus,
+                        manualOverride: true
+                      });
+                      setEditingRoutineItem(prev => ({
+                        ...prev,
+                        products: [...(prev.products || []), pObj].filter(Boolean)
+                      }));
+                      setEditRoutineProdDraft('');
+                    }}
+                    className="px-2.5 rounded-lg bg-[#e0a96d]/20 text-[#e0a96d] border border-[#e0a96d]/35 font-bold cursor-pointer"
+                  >
+                    +
+                  </button>
+                </div>
+
+                {Array.isArray(editingRoutineItem.products) && editingRoutineItem.products.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {editingRoutineItem.products.map(prod => (
+                      <div key={prod.id} className="inline-flex items-center gap-1 bg-[#11131a] border border-slate-700 px-2 py-1 rounded-lg text-[10.5px] text-slate-200">
+                        <span>{prod.name}</span>
+                        <span className="inline-flex items-center gap-0.5 pl-1 border-l border-slate-700">
+                          {[
+                            { st: 'owned', icon: '✅', title: 'Ya lo tengo' },
+                            { st: 'running_low', icon: '⚠️', title: 'Ya casi se acaba' },
+                            { st: 'to_buy', icon: '🛒', title: 'Falta comprar' },
+                            { st: 'to_try', icon: '🧪', title: 'Por probar' },
+                            { st: 'never', icon: '🚫', title: 'No usar' }
+                          ].map(opt => (
+                            <button
+                              key={opt.st}
+                              type="button"
+                              onClick={() => {
+                                setEditingRoutineItem(prev => ({
+                                  ...prev,
+                                  products: (prev.products || []).map(p =>
+                                    p.id === prod.id ? { ...p, status: opt.st, manualOverride: true } : p
+                                  )
+                                }));
+                              }}
+                              title={opt.title}
+                              className={`px-0.5 rounded text-[10px] cursor-pointer ${
+                                (prod.status || 'owned') === opt.st ? 'bg-[#e0a96d]/30 ring-1 ring-[#e0a96d]' : 'opacity-45 hover:opacity-100'
+                              }`}
+                            >
+                              {opt.icon}
+                            </button>
+                          ))}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingRoutineItem(prev => ({
+                              ...prev,
+                              products: (prev.products || []).filter(p => p.id !== prod.id)
+                            }));
+                          }}
+                          className="text-slate-400 hover:text-rose-400 ml-0.5 cursor-pointer"
+                          title="Quitar producto"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-end gap-3 pt-2">
