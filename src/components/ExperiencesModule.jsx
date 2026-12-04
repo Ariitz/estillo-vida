@@ -22,7 +22,8 @@ import {
   Laptop,
   Wifi,
   Plug,
-  Volume2
+  Volume2,
+  PawPrint
 } from 'lucide-react';
 import { compressImage, analyzeExperienceImage } from '../utils/geminiService';
 import { sanitizeExperienceList, sanitizeExperienceItem } from '../utils/sanitizers';
@@ -41,6 +42,7 @@ export default function ExperiencesModule({
   const [statusFilter, setStatusFilter] = useState('all');
   const [verdictFilter, setVerdictFilter] = useState('all');
   const [homeOfficeFilter, setHomeOfficeFilter] = useState('all');
+  const [petFriendlyFilter, setPetFriendlyFilter] = useState('all');
 
   // Form states
   const [isAdding, setIsAdding] = useState(false);
@@ -61,6 +63,8 @@ export default function ExperiencesModule({
   const [noiseOrComfort, setNoiseOrComfort] = useState('unknown'); // 'unknown' | 'quiet' | 'moderate' | 'noisy'
   const [bestBranchesOrTables, setBestBranchesOrTables] = useState('');
   const [homeOfficeNotes, setHomeOfficeNotes] = useState('');
+  const [petFriendlyStatus, setPetFriendlyStatus] = useState('unknown'); // 'unknown' | 'yes' | 'terrace_only' | 'no'
+  const [petFriendlyNotes, setPetFriendlyNotes] = useState('');
   const [isAnalyzingImage, setIsAnalyzingImage] = useState(false);
   const fileInputRef = useRef(null);
 
@@ -129,7 +133,9 @@ export default function ExperiencesModule({
       powerOutlets: itemType === 'place' ? powerOutlets : 'unknown',
       noiseOrComfort: itemType === 'place' ? noiseOrComfort : 'unknown',
       bestBranchesOrTables: itemType === 'place' ? bestBranchesOrTables.trim() : '',
-      homeOfficeNotes: itemType === 'place' ? homeOfficeNotes.trim() : ''
+      homeOfficeNotes: itemType === 'place' ? homeOfficeNotes.trim() : '',
+      petFriendlyStatus: itemType === 'place' ? petFriendlyStatus : 'unknown',
+      petFriendlyNotes: itemType === 'place' ? petFriendlyNotes.trim() : ''
     };
 
     const sanitized = sanitizeExperienceItem(newItem);
@@ -146,6 +152,8 @@ export default function ExperiencesModule({
     setNoiseOrComfort('unknown');
     setBestBranchesOrTables('');
     setHomeOfficeNotes('');
+    setPetFriendlyStatus('unknown');
+    setPetFriendlyNotes('');
     setIsAdding(false);
     setSimilarPrompt(null);
     showToast('success', 'Registro Guardado', `Se guardó "${trimmedName}" en tu bitácora.`);
@@ -197,7 +205,9 @@ export default function ExperiencesModule({
       powerOutlets: item.powerOutlets || 'unknown',
       noiseOrComfort: item.noiseOrComfort || 'unknown',
       bestBranchesOrTables: item.bestBranchesOrTables || '',
-      homeOfficeNotes: item.homeOfficeNotes || ''
+      homeOfficeNotes: item.homeOfficeNotes || '',
+      petFriendlyStatus: item.petFriendlyStatus || 'unknown',
+      petFriendlyNotes: item.petFriendlyNotes || ''
     });
   };
 
@@ -216,7 +226,8 @@ export default function ExperiencesModule({
       placeOrBrand: (editingItem.placeOrBrand || '').trim(),
       notes: (editingItem.notes || '').trim(),
       bestBranchesOrTables: (editingItem.bestBranchesOrTables || '').trim(),
-      homeOfficeNotes: (editingItem.homeOfficeNotes || '').trim()
+      homeOfficeNotes: (editingItem.homeOfficeNotes || '').trim(),
+      petFriendlyNotes: (editingItem.petFriendlyNotes || '').trim()
     };
 
     const sanitized = sanitizeExperienceItem(updatedObj);
@@ -277,7 +288,9 @@ export default function ExperiencesModule({
   const handleUpdateHomeOfficeField = (itemId, field, value, toastMsg = '') => {
     setExperiences(prev => (Array.isArray(prev) ? prev : []).map(item => {
       if (item && item.id === itemId) {
-        const nextType = (field === 'homeOfficeStatus' && value !== 'none') ? 'place' : item.type;
+        const nextType = ((field === 'homeOfficeStatus' && value !== 'none') || (field === 'petFriendlyStatus' && value !== 'unknown'))
+          ? 'place'
+          : item.type;
         return sanitizeExperienceItem({
           ...item,
           type: nextType,
@@ -287,7 +300,7 @@ export default function ExperiencesModule({
       return item;
     }));
     if (toastMsg) {
-      showToast('info', '💻 Home Office Actualizado', toastMsg);
+      showToast('info', field.startsWith('petFriendly') ? '🐾 Pet-Friendly Actualizado' : '💻 Home Office Actualizado', toastMsg);
     }
   };
 
@@ -333,6 +346,7 @@ export default function ExperiencesModule({
     const notesStr = String(item.notes || '');
     const branchesStr = String(item.bestBranchesOrTables || '');
     const hoNotesStr = String(item.homeOfficeNotes || '');
+    const petNotesStr = String(item.petFriendlyNotes || '');
     const search = String(searchTerm || '').toLowerCase().trim();
 
     const matchesSearch = !search ||
@@ -340,7 +354,8 @@ export default function ExperiencesModule({
       placeOrBrandStr.toLowerCase().includes(search) ||
       notesStr.toLowerCase().includes(search) ||
       branchesStr.toLowerCase().includes(search) ||
-      hoNotesStr.toLowerCase().includes(search);
+      hoNotesStr.toLowerCase().includes(search) ||
+      petNotesStr.toLowerCase().includes(search);
     
     const matchesType = typeFilter === 'all' || item.type === typeFilter;
     const matchesCat = catFilter === 'all' || item.category === catFilter;
@@ -362,7 +377,18 @@ export default function ExperiencesModule({
       matchesHomeOffice = item.homeOfficeStatus === 'no';
     }
 
-    return matchesSearch && matchesType && matchesCat && matchesStatus && matchesVerdict && matchesHomeOffice;
+    let matchesPetFriendly = true;
+    if (petFriendlyFilter === 'any_yes') {
+      matchesPetFriendly = item.petFriendlyStatus === 'yes' || item.petFriendlyStatus === 'terrace_only';
+    } else if (petFriendlyFilter === 'yes') {
+      matchesPetFriendly = item.petFriendlyStatus === 'yes';
+    } else if (petFriendlyFilter === 'terrace_only') {
+      matchesPetFriendly = item.petFriendlyStatus === 'terrace_only';
+    } else if (petFriendlyFilter === 'no') {
+      matchesPetFriendly = item.petFriendlyStatus === 'no';
+    }
+
+    return matchesSearch && matchesType && matchesCat && matchesStatus && matchesVerdict && matchesHomeOffice && matchesPetFriendly;
   });
 
   return (
@@ -391,7 +417,7 @@ export default function ExperiencesModule({
         </div>
 
         {/* Filter selectors row */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-2 border-t border-slate-800">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-2 border-t border-slate-800">
           <div>
             <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Tipo</label>
             <select
@@ -442,7 +468,7 @@ export default function ExperiencesModule({
               <option value="no">👎 No volvería / No compraría</option>
             </select>
           </div>
-          <div className="col-span-2 sm:col-span-1">
+          <div>
             <label className="block text-[10px] font-bold text-[#e0a96d] uppercase mb-1">💻 Home Office</label>
             <select
               value={homeOfficeFilter}
@@ -456,6 +482,20 @@ export default function ExperiencesModule({
               <option value="outlets">🔌 Con enchufe para laptop</option>
               <option value="wifi">📶 Con buen Internet / Wi-Fi</option>
               <option value="no">🚫 No apto para Home Office</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold text-emerald-400 uppercase mb-1">🐾 Pet-Friendly</label>
+            <select
+              value={petFriendlyFilter}
+              onChange={(e) => setPetFriendlyFilter(e.target.value)}
+              className="w-full bg-[#0b0c10] border border-emerald-500/30 rounded py-1.5 px-2 text-xs text-slate-200 focus:outline-none"
+            >
+              <option value="all">Todos (Pet-Friendly)</option>
+              <option value="any_yes">🐾 Aceptan perritos (Sí + Terraza)</option>
+              <option value="yes">✅ Sí, Pet-Friendly total</option>
+              <option value="terrace_only">🌿 Solo en terraza / exterior</option>
+              <option value="no">🚫 No es Pet-Friendly</option>
             </select>
           </div>
         </div>
@@ -832,6 +872,37 @@ export default function ExperiencesModule({
                   />
                 </div>
               </div>
+
+              {/* Pet-Friendly Option inside Add Form */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-800">
+                <div>
+                  <label className="block text-[10px] font-bold text-emerald-400 uppercase mb-1">
+                    🐾 ¿Es Pet-Friendly? (Para ir con Mona)
+                  </label>
+                  <select
+                    value={petFriendlyStatus}
+                    onChange={(e) => setPetFriendlyStatus(e.target.value)}
+                    className="w-full bg-[#171a24] border border-emerald-500/30 rounded-lg py-2 px-2.5 text-xs text-slate-100 focus:outline-none cursor-pointer"
+                  >
+                    <option value="unknown">➖ Sin definir</option>
+                    <option value="yes">🐾 Sí, Pet-Friendly (interior y terraza)</option>
+                    <option value="terrace_only">🌿 Solo en terraza / exterior</option>
+                    <option value="no">🚫 No es Pet-Friendly</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                    🐶 Notas Pet-Friendly (Opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={petFriendlyNotes}
+                    onChange={(e) => setPetFriendlyNotes(e.target.value)}
+                    placeholder="Ej. Le ponen platito de agua, aceptan razas grandes, piso sin resbalar..."
+                    className="w-full bg-[#171a24] border border-emerald-500/20 rounded-lg py-2 px-3 text-slate-100 text-xs focus:outline-none focus:border-emerald-400"
+                  />
+                </div>
+              </div>
             </div>
           )}
 
@@ -1132,6 +1203,50 @@ export default function ExperiencesModule({
                         placeholder="💻 Notas Home Office (ej. Sí hay Internet pero no enchufes en terraza, o sí hay enchufe pero llevar datos)..."
                         className="w-full bg-[#171a24] border border-slate-800 focus:border-[#e0a96d]/40 rounded-lg p-2 text-[11px] text-slate-300 focus:outline-none h-14 resize-none"
                       />
+                    </div>
+
+                    {/* Pet-Friendly Toggle & Note on Card */}
+                    <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+                          <PawPrint className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Pet-Friendly</span>
+                        </span>
+                        <select
+                          value={item.petFriendlyStatus || 'unknown'}
+                          onChange={(e) =>
+                            handleUpdateHomeOfficeField(
+                              item.id,
+                              'petFriendlyStatus',
+                              e.target.value,
+                              `Estado Pet-Friendly de "${item.name}" actualizado.`
+                            )
+                          }
+                          className={`text-[10px] font-bold py-1 px-2 rounded-lg border cursor-pointer focus:outline-none transition-all ${
+                            item.petFriendlyStatus === 'yes'
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                              : item.petFriendlyStatus === 'terrace_only'
+                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                              : item.petFriendlyStatus === 'no'
+                              ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+                              : 'bg-[#171a24] text-slate-400 border-slate-700'
+                          }`}
+                        >
+                          <option value="unknown" className="bg-[#171a24] text-slate-300">➖ ¿Es Pet-Friendly?</option>
+                          <option value="yes" className="bg-[#171a24] text-emerald-300">🐾 Sí, Pet-Friendly</option>
+                          <option value="terrace_only" className="bg-[#171a24] text-amber-300">🌿 Solo terraza / exterior</option>
+                          <option value="no" className="bg-[#171a24] text-rose-300">🚫 No es Pet-Friendly</option>
+                        </select>
+                      </div>
+                      {(item.petFriendlyStatus === 'yes' || item.petFriendlyStatus === 'terrace_only' || item.petFriendlyNotes) && (
+                        <input
+                          type="text"
+                          value={item.petFriendlyNotes || ''}
+                          onChange={(e) => handleUpdateHomeOfficeField(item.id, 'petFriendlyNotes', e.target.value)}
+                          placeholder="🐶 Nota Pet-Friendly (ej. Dan agua a Mona, solo terraza, aceptan perros grandes)..."
+                          className="w-full bg-[#171a24] border border-emerald-500/20 focus:border-emerald-400/50 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-200 focus:outline-none"
+                        />
+                      )}
                     </div>
                   </div>
                 )}
@@ -1505,6 +1620,37 @@ export default function ExperiencesModule({
                       placeholder="Ej. Tienen Internet rápido pero pocos enchufes (o al revés: sí hay contacto para mi lap pero el Wi-Fi se corta, mejor llevar hotspot)..."
                       className="w-full bg-[#171a24] border border-[#e0a96d]/20 rounded-lg p-2 text-slate-100 text-xs focus:outline-none focus:border-[#e0a96d] h-16 resize-none"
                     />
+                  </div>
+
+                  {/* Pet-Friendly inside Edit Modal */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800">
+                    <div>
+                      <label className="block text-[10px] font-bold text-emerald-400 uppercase mb-1">
+                        🐾 ¿Es Pet-Friendly?
+                      </label>
+                      <select
+                        value={editingItem.petFriendlyStatus || 'unknown'}
+                        onChange={(e) => setEditingItem({ ...editingItem, petFriendlyStatus: e.target.value })}
+                        className="w-full bg-[#171a24] border border-emerald-500/30 rounded-lg py-1.5 px-2 text-xs text-slate-100 focus:outline-none"
+                      >
+                        <option value="unknown">➖ Sin definir</option>
+                        <option value="yes">🐾 Sí, Pet-Friendly (interior y terraza)</option>
+                        <option value="terrace_only">🌿 Solo en terraza / exterior</option>
+                        <option value="no">🚫 No es Pet-Friendly</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                        🐶 Notas Pet-Friendly
+                      </label>
+                      <input
+                        type="text"
+                        value={editingItem.petFriendlyNotes || ''}
+                        onChange={(e) => setEditingItem({ ...editingItem, petFriendlyNotes: e.target.value })}
+                        placeholder="Ej. Le ponen agua, aceptan razas grandes..."
+                        className="w-full bg-[#171a24] border border-emerald-500/20 rounded-lg py-1.5 px-2.5 text-slate-100 text-xs focus:outline-none focus:border-emerald-400"
+                      />
+                    </div>
                   </div>
                 </div>
               )}

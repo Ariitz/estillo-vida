@@ -213,6 +213,8 @@ export const extractRoutineProductsFromText = (desc = '', title = '') => {
     /raspador\s+lingual(?:\s+de\s+cobre\/acero)?/gi,
     /hilo\s+dental/gi,
     /cepillo\s+suave/gi,
+    /pasta\s+dental(?:\s+preventiva)?/gi,
+    /enjuague\s+bucal(?:\s+sin\s+alcohol)?/gi,
     /M[aá]scara\s+LED(?:\s+roja)?/gi,
     /Mascarilla(?:\s+Coreana)?\s+de\s+Arroz/gi,
     /T[eé]\s+verde\s+o\s+negro/gi
@@ -487,6 +489,7 @@ export const sanitizeExperienceItem = (exp) => {
   const validWifi = ['unknown', 'good', 'regular', 'none'];
   const validOutlets = ['unknown', 'many', 'limited', 'none'];
   const validNoise = ['unknown', 'quiet', 'moderate', 'noisy'];
+  const validPetFriendly = ['unknown', 'yes', 'terrace_only', 'no'];
 
   return {
     id: safeString(exp.id || 'exp-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4)),
@@ -506,7 +509,9 @@ export const sanitizeExperienceItem = (exp) => {
     powerOutlets: validOutlets.includes(exp.powerOutlets) ? exp.powerOutlets : 'unknown',
     noiseOrComfort: validNoise.includes(exp.noiseOrComfort) ? exp.noiseOrComfort : 'unknown',
     bestBranchesOrTables: safeString(exp.bestBranchesOrTables || ''),
-    homeOfficeNotes: safeString(exp.homeOfficeNotes || '')
+    homeOfficeNotes: safeString(exp.homeOfficeNotes || ''),
+    petFriendlyStatus: validPetFriendly.includes(exp.petFriendlyStatus) ? exp.petFriendlyStatus : 'unknown',
+    petFriendlyNotes: safeString(exp.petFriendlyNotes || '')
   };
 };
 

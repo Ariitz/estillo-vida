@@ -83,9 +83,11 @@ const initialSchedule = [
   { id: 6, time: '08:15 AM', title: 'Secado y cuidado corporal', desc: 'Turbante de microfibra, crema de urea en codos/talones, crema hidratante con FPS 30+.', category: 'morning', completed: false },
   { id: 7, time: '08:45 AM', title: 'Desayuno denso + Suplementación', desc: 'Multivitamínico, Omega-3, Calcio + D3, Biotina, Colágeno disuelto.', category: 'morning', completed: false },
   { id: 8, time: '12:00 PM', title: 'Reaplicación de FPS (Mediodía)', desc: 'Matificar con papel de arroz y aplicar bruma de rosas + protector FPS.', category: 'afternoon', completed: false },
+  { id: 'oral-afternoon', time: '03:00 PM', title: 'Limpieza oral de la tarde', desc: 'Enjuague con agua tras la comida (esperar 20-30 min), cepillo suave a 45°, pasta dental preventiva e hilo dental.', category: 'afternoon', completed: false },
   { id: 9, time: '04:00 PM', title: 'Reaplicación de FPS (Tarde)', desc: 'Brindarle frescura al rostro con bruma de rosas y protector FPS.', category: 'afternoon', completed: false },
   { id: 10, time: '05:00 PM', title: 'Hora del Té', desc: 'Té verde o negro acompañado de sándwiches de pepino y requesón en triángulos sin corteza.', category: 'afternoon', completed: false },
   { id: 11, time: '09:30 PM', title: 'Noche & Skincare rotativo', desc: 'Noches Retinol + CeraVe PM vs Noches Concha Nácar + Teatrical Aclaradora. Perspirex/Drysol (2 veces por semana).', category: 'night', completed: false },
+  { id: 'oral-night', time: '09:45 PM', title: 'Limpieza oral nocturna profunda', desc: 'Hilo dental, raspador lingual de cobre/acero, cepillo suave a 45° con pasta dental preventiva y enjuague bucal sin alcohol antes de dormir.', category: 'night', completed: false },
   { id: 12, time: '10:00 PM', title: 'Citrato de Magnesio & Relajación', desc: 'Tomar magnesio, elevar piernas a 90° por 10 min y descanso zen.', category: 'night', completed: false }
 ];
 
@@ -505,8 +507,55 @@ export default function App() {
     return fallback;
   };
 
+  const ensureAfternoonAndNightOralHygiene = (rawList) => {
+    const sanitized = sanitizeScheduleList(rawList);
+    if (localStorage.getItem('aura-migrated-oral-pm-v1') === 'true') {
+      return sanitized;
+    }
+    const isOralEntry = (it) =>
+      /higiene\s+oral|limpieza\s+oral|cepillado\s+dental|lavar.*dientes|hilo\s+dental/i.test(
+        `${it?.title || ''} ${it?.desc || ''}`
+      );
+    const hasAfternoonOral = sanitized.some(it => it.category === 'afternoon' && isOralEntry(it));
+    const hasNightOral = sanitized.some(it => it.category === 'night' && isOralEntry(it));
+
+    const toAppend = [];
+    if (!hasAfternoonOral) {
+      toAppend.push({
+        id: 'oral-afternoon',
+        time: '03:00 PM',
+        title: 'Limpieza oral de la tarde',
+        desc: 'Enjuague con agua tras la comida (esperar 20-30 min), cepillo suave a 45°, pasta dental preventiva e hilo dental.',
+        category: 'afternoon',
+        completed: false
+      });
+    }
+    if (!hasNightOral) {
+      toAppend.push({
+        id: 'oral-night',
+        time: '09:45 PM',
+        title: 'Limpieza oral nocturna profunda',
+        desc: 'Hilo dental, raspador lingual de cobre/acero, cepillo suave a 45° con pasta dental preventiva y enjuague bucal sin alcohol antes de dormir.',
+        category: 'night',
+        completed: false
+      });
+    }
+
+    localStorage.setItem('aura-migrated-oral-pm-v1', 'true');
+    if (toAppend.length === 0) return sanitized;
+
+    const merged = sanitizeScheduleList([...sanitized, ...toAppend]);
+    try {
+      localStorage.setItem('aura-schedule', JSON.stringify(merged));
+      localStorage.setItem('aura-last-updated', Date.now().toString());
+    } catch (e) {
+      console.warn('Could not persist migrated oral hygiene schedule:', e);
+    }
+    return merged;
+  };
+
   const [schedule, setSchedule] = useState(() =>
-    sanitizeScheduleList(getSavedArray('aura-schedule', initialSchedule))
+    ensureAfternoonAndNightOralHygiene(getSavedArray('aura-schedule', initialSchedule))
   );
 
   const [selfCareActivities, setSelfCareActivities] = useState(() =>
