@@ -4921,6 +4921,29 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con esta estructura exacta:
 // 12. RECEIPT / TICKET SCANNER FOR PRICE COMPARATOR
 // ==========================================
 
+export const isCrypticReceiptProductName = (name = '', rawTicketText = '') => {
+  const clean = String(name || '').trim();
+  if (!clean || clean.length < 3) return true;
+  // Contains long SKU / barcode numbers (5+ digits)
+  if (/\d{5,}/.test(clean)) return true;
+  // Generic POS placeholder words
+  if (/^(art\.?|articulo|prod\.?|producto|dept\.?|depto|sku|cod\.?|codigo|misc|varios|gral)\b/i.test(clean)) return true;
+  // Mostly uppercase letters + numbers/symbols with truncated consonant-only abbreviations
+  const tokens = clean.split(/[\s/*#-]+/).filter(Boolean);
+  const alphaTokens = tokens.filter(t => /[a-zA-ZáéíóúÁÉÍÓÚñÑ]/.test(t));
+  if (alphaTokens.length === 0) return true;
+  const hasConsonantOnlyAbbr = alphaTokens.some(
+    t => t.length >= 2 && t.length <= 5 && /^[BCDFGHJKLMNPQRSTVWXYZbcdfghjklmnpqrstvwxyz]+$/.test(t) && !/^(ml|kg|gr|lt|pz|pza|pack|fps|spf|pm|am|xl)$/i.test(t)
+  );
+  if (hasConsonantOnlyAbbr) return true;
+  // Exact all-caps copy of a cryptic raw ticket string containing abbreviations/slashes/codes
+  const isAllCaps = clean === clean.toUpperCase() && /[A-Z]/.test(clean);
+  if (isAllCaps && rawTicketText && clean === String(rawTicketText).trim() && (/\d/.test(clean) || /[/*#]/.test(clean) || tokens.some(t => t.length <= 2 && /^[A-Z]+$/.test(t)))) {
+    return true;
+  }
+  return false;
+};
+
 export const analyzeReceiptImage = async (base64Data, mimeType, apiKey, existingHouseholdItems = []) => {
   const todayStr = new Date().toISOString().split('T')[0];
 
@@ -4957,31 +4980,43 @@ Analiza la fotografía de este TICKET DE COMPRA y extrae:
 1. Nombre normalizado de la tienda (ej. "Costco", "Sam's Club", "Walmart", "Bodega Aurrera", "Tiendas 3B", "Chedraui", "Soriana", "HEB", "Farmacias Guadalajara", "Farmacias del Ahorro", "Petco", etc.).
 2. Fecha de compra en formato YYYY-MM-DD (si no es legible, usa "${todayStr}").
 3. Cada producto comprado en el ticket (ignora líneas de subtotal, IVA, total, cambio, pago con tarjeta, descuentos vacíos o bolsas salvo que sean relevantes).
-4. Traduce las abreviaturas típicas de ticket (ej. "JAM PAV SAN RAF 250G" -> name: "Jamón", variety: "Pechuga de Pavo San Rafael 250g", quantity: 250; "PAP HIG KIRK 40R" -> name: "Papel Higiénico", variety: "Kirkland 40 rollos", quantity: 40; "YOG GRIEGO OIKOS 900G" -> name: "Yogurt Griego", variety: "Oikos Natural 900g", quantity: 900).
-5. IMPORTANTE — CRUCE CON INVENTARIO ACTUAL DE LA USUARIA:
+4. Traduce las abreviaturas claras de ticket a nombres comprensibles en español (ej. "JAM PAV SAN RAF 250G" -> name: "Jamón", variety: "Pechuga de Pavo San Rafael 250g", quantity: 250; "PAP HIG KIRK 40R" -> name: "Papel Higiénico", variety: "Kirkland 40 rollos", quantity: 40; "YOG GRIEGO OIKOS 900G" -> name: "Yogurt Griego", variety: "Oikos Natural 900g", quantity: 900).
+5. REGLA CRÍTICA DE CONFIANZA Y DUDAS (MUY IMPORTANTE):
+   - NUNCA inventes con seguridad falsa ni subas un código/abreviatura rara tal cual como si estuvieras seguro.
+   - Si una línea del ticket usa códigos numéricos/SKU, abreviaturas confusas, está borrosa o tienes cualquier duda sobre qué producto es exactamente (ej. "KS 149820", "ART 884", "CRV LH", "PAVO SR", "PROD GRAL", "PROMO 2X1"):
+     * Pon "confidence": "low" (o "medium" si tienes una sospecha parcial pero no certeza total)
+     * Pon "needsClarification": true
+     * En "clarificationQuestion" pregúntale claramente a la usuaria en español qué producto es (citando el texto exacto del ticket y el precio), por ejemplo: "El ticket dice 'KS 149820' ($289.00) y parece un código interno. ¿Qué producto compraste exactamente?"
+     * En "possibleInterpretations" pon de 0 a 3 opciones posibles en lenguaje natural si puedes deducir algo, o [] si no se puede deducir.
+   - Solo pon "confidence": "high" y "needsClarification": false cuando el producto sea 100% claro y comprensible en español normal.
+6. IMPORTANTE — CRUCE CON INVENTARIO ACTUAL DE LA USUARIA:
 Aquí está el catálogo actual de productos ya registrados por la usuaria:
 ${JSON.stringify(compactInventory)}
 
 Para CADA producto del ticket, verifica si corresponde a alguno de los productos ya registrados en el catálogo de arriba (aunque el ticket use abreviaturas).
-- Si SÍ corresponde a un producto existente, coloca su "id" exacto en "matchedExistingId" y usa el nombre limpio.
-- Si NO existe todavía en su catálogo, pon "matchedExistingId": null.
+- Si SÍ corresponde con alta certeza a un producto existente, coloca su "id" exacto en "matchedExistingId" y usa el nombre limpio.
+- Si NO estás seguro o no existe todavía en su catálogo, pon "matchedExistingId": null.
 
 Responde EXCLUSIVAMENTE con un objeto JSON válido con esta estructura exacta:
 {
   "storeName": "Nombre normalizado de la tienda",
   "purchaseDate": "YYYY-MM-DD",
   "totalAmount": 0,
-  "summaryNote": "Resumen breve de 1 oración sobre lo detectado en el ticket.",
+  "summaryNote": "Resumen breve de 1 oración sobre lo detectado en el ticket (mencionando si hubo líneas dudosas o códigos que requieren confirmación).",
   "items": [
     {
-      "rawTicketText": "Texto tal como aparece en el ticket",
-      "name": "Nombre general limpio del producto (ej. Jamón, Yogurt Griego, Granola, Papel Higiénico, Limpiador CeraVe)",
+      "rawTicketText": "Texto exacto tal como aparece en el ticket",
+      "name": "Nombre general limpio del producto (si hay duda, pon tu mejor interpretación o vacío/descripción corta, pero marca needsClarification: true)",
       "variety": "Marca / variedad / presentación exacta (ej. Oikos Natural 900g)",
       "category": "Despensa" | "Skincare" | "Dental" | "Higiene" | "Limpieza" | "Mascota" | "Otros",
       "price": 85.5,
       "quantity": 1,
       "unitLabel": "pza / g / ml / rollos",
-      "matchedExistingId": "id-del-producto-o-null"
+      "matchedExistingId": "id-del-producto-o-null",
+      "confidence": "high" | "medium" | "low",
+      "needsClarification": false,
+      "clarificationQuestion": "Si needsClarification es true, pregunta clara a la usuaria explicando por qué hay duda (código, abreviatura o texto borroso).",
+      "possibleInterpretations": ["Posible producto 1", "Posible producto 2"]
     }
   ]
 }
@@ -5042,17 +5077,39 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con esta estructura exacta:
         summaryNote: String(parsed.summaryNote || `Se detectaron ${parsedItems.length} producto(s) en tu ticket.`),
         items: parsedItems
           .filter(it => it && (it.name || it.rawTicketText) && Number(it.price) > 0)
-          .map((it, idx) => ({
-            id: `rcpt-${Date.now()}-${idx}`,
-            rawTicketText: String(it.rawTicketText || it.name || '').trim(),
-            name: String(it.name || it.rawTicketText || 'Producto').trim(),
-            variety: String(it.variety || '').trim(),
-            category: validCategories.includes(it.category) ? it.category : 'Despensa',
-            price: Number(it.price) || 0,
-            quantity: Math.max(1, Number(it.quantity) || 1),
-            unitLabel: String(it.unitLabel || 'pza').trim(),
-            matchedExistingId: it.matchedExistingId && it.matchedExistingId !== 'null' ? String(it.matchedExistingId) : null
-          }))
+          .map((it, idx) => {
+            const rawTicketText = String(it.rawTicketText || it.name || '').trim();
+            const cleanName = String(it.name || '').trim();
+            const confidence = ['high', 'medium', 'low'].includes(String(it.confidence || '').toLowerCase())
+              ? String(it.confidence).toLowerCase()
+              : 'medium';
+            const crypticDetected = isCrypticReceiptProductName(cleanName, rawTicketText);
+            const needsClarification = Boolean(it.needsClarification) || confidence !== 'high' || crypticDetected;
+            const possibleInterpretations = Array.isArray(it.possibleInterpretations)
+              ? it.possibleInterpretations.map(s => String(s || '').trim()).filter(Boolean).slice(0, 3)
+              : [];
+            const defaultQuestion = crypticDetected
+              ? `El ticket muestra el código/abreviatura "${rawTicketText}" ($${(Number(it.price) || 0).toFixed(2)}). ¿Qué producto es exactamente? No se subirá tal cual para evitar nombres confusos.`
+              : `No estoy 100% segura de qué producto es "${rawTicketText}" ($${(Number(it.price) || 0).toFixed(2)}). Confirma el nombre o vincúlalo con uno de tus productos.`;
+
+            return {
+              id: `rcpt-${Date.now()}-${idx}`,
+              rawTicketText,
+              name: cleanName || rawTicketText,
+              variety: String(it.variety || '').trim(),
+              category: validCategories.includes(it.category) ? it.category : 'Despensa',
+              price: Number(it.price) || 0,
+              quantity: Math.max(1, Number(it.quantity) || 1),
+              unitLabel: String(it.unitLabel || 'pza').trim(),
+              matchedExistingId: (!needsClarification && it.matchedExistingId && it.matchedExistingId !== 'null') ? String(it.matchedExistingId) : null,
+              confidence: crypticDetected ? 'low' : confidence,
+              needsClarification,
+              clarificationQuestion: needsClarification
+                ? String(it.clarificationQuestion || defaultQuestion).trim()
+                : '',
+              possibleInterpretations
+            };
+          })
       };
     } catch (err) {
       console.warn(`Receipt analysis with ${model} failed:`, err.message);

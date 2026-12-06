@@ -39,7 +39,7 @@ import {
   Scale,
   Receipt
 } from 'lucide-react';
-import { compressImage, analyzeProductImage, analyzeReceiptImage, suggestStoresAndEquivalents, suggestPossibleProducts, generateFallbackStoreSuggestions } from '../utils/geminiService';
+import { compressImage, analyzeProductImage, analyzeReceiptImage, isCrypticReceiptProductName, suggestStoresAndEquivalents, suggestPossibleProducts, generateFallbackStoreSuggestions } from '../utils/geminiService';
 import { findSimilarity, findSimilarHouseholdItems, findHouseholdSimilarity, normalizeString, matchesFlexibleSearch, scoreHouseholdItemSearch } from '../utils/similarity';
 import { safeNumber, sanitizeHouseholdItem, sanitizeHouseholdList } from '../utils/sanitizers';
 import { getLocalDateString, formatDisplayDate } from '../utils/dateUtils';
@@ -404,15 +404,47 @@ export default function PriceComparatorModule({
     const newQty = Math.max(1, safeNumber(rowInput.quantity, 1));
     const newVariety = String(rowInput.variety || '').trim();
     const normVar = normalizeString(newVariety);
+    const userConfirmed = Boolean(rowInput.userConfirmed);
+
+    // Detect cryptic POS codes / ambiguous abbreviations so they are NEVER auto-uploaded raw
+    const crypticName = !userConfirmed && isCrypticReceiptProductName(rowInput.name, rowInput.rawTicketText);
+    const needsClarification = !userConfirmed && (Boolean(rowInput.needsClarification) || crypticName);
+    const defaultClarificationMsg = `El ticket muestra "${rowInput.rawTicketText || rowInput.name}" ($${newPrice.toFixed(2)}) y parece un código o abreviatura confusa. Dime qué producto es (o vincúlalo con uno existente) antes de subirlo.`;
+    const clarificationQuestion = needsClarification
+      ? String(rowInput.clarificationQuestion || defaultClarificationMsg).trim()
+      : '';
+    const possibleInterpretations = Array.isArray(rowInput.possibleInterpretations)
+      ? rowInput.possibleInterpretations
+      : [];
 
     let matchedItem = null;
     if (rowInput.matchedItemId && rowInput.matchedItemId !== '__NEW__') {
       matchedItem = itemsCatalog.find(it => it && it.id === rowInput.matchedItemId) || null;
-    } else if (rowInput.matchedItemId !== '__NEW__') {
+    } else if (!needsClarification && rowInput.matchedItemId !== '__NEW__') {
       const simCandidates = findSimilarHouseholdItems(`${rowInput.name || ''} ${newVariety}`.trim(), itemsCatalog, 2);
       if (simCandidates.length > 0 && simCandidates[0].score >= 0.55) {
         matchedItem = simCandidates[0].item;
       }
+    }
+
+    if (needsClarification && !matchedItem) {
+      return {
+        ...rowInput,
+        matchedItemId: '__NEW__',
+        matchedItemName: '',
+        suggestionType: 'needs_clarification',
+        needsClarification: true,
+        userConfirmed: false,
+        clarificationQuestion,
+        possibleInterpretations,
+        previousPrice: null,
+        previousQty: null,
+        previousDate: '',
+        priceDiff: null,
+        priceDiffPct: null,
+        wasPendingStore: false,
+        selected: false
+      };
     }
 
     if (!matchedItem) {
@@ -421,6 +453,10 @@ export default function PriceComparatorModule({
         matchedItemId: '__NEW__',
         matchedItemName: '',
         suggestionType: 'new_product',
+        needsClarification: false,
+        userConfirmed,
+        clarificationQuestion: '',
+        possibleInterpretations,
         previousPrice: null,
         previousQty: null,
         previousDate: '',
@@ -463,6 +499,10 @@ export default function PriceComparatorModule({
         matchedItemId: matchedItem.id,
         matchedItemName: matchedItem.name,
         suggestionType: isPriceChanged ? 'price_changed' : 'same_price',
+        needsClarification: false,
+        userConfirmed: true,
+        clarificationQuestion: '',
+        possibleInterpretations,
         previousPrice: prevPrice,
         previousQty: prevQty,
         previousDate: matchedStoreEntry.updatedAt || '',
@@ -478,6 +518,10 @@ export default function PriceComparatorModule({
       matchedItemId: matchedItem.id,
       matchedItemName: matchedItem.name,
       suggestionType: 'new_store',
+      needsClarification: false,
+      userConfirmed: true,
+      clarificationQuestion: '',
+      possibleInterpretations,
       previousPrice: null,
       previousQty: null,
       previousDate: '',
@@ -522,24 +566,34 @@ export default function PriceComparatorModule({
             price: raw.price || '',
             quantity: raw.quantity || 1,
             unitLabel: raw.unitLabel || 'pza',
-            matchedItemId: raw.matchedExistingId || null
+            matchedItemId: raw.matchedExistingId || null,
+            confidence: raw.confidence || 'medium',
+            needsClarification: Boolean(raw.needsClarification),
+            clarificationQuestion: raw.clarificationQuestion || '',
+            possibleInterpretations: Array.isArray(raw.possibleInterpretations) ? raw.possibleInterpretations : [],
+            userConfirmed: false
           },
           detectedStore,
           safeCatalog
         )
       );
 
+      // Put doubtful/ambiguous code rows first so the user resolves them immediately
+      evaluatedRows.sort((a, b) => (b.needsClarification ? 1 : 0) - (a.needsClarification ? 1 : 0));
       setReceiptRows(evaluatedRows);
 
+      const doubtCount = evaluatedRows.filter(r => r.needsClarification).length;
       const changedCount = evaluatedRows.filter(r => r.suggestionType === 'price_changed').length;
       const newStoreCount = evaluatedRows.filter(r => r.suggestionType === 'new_store').length;
       const newProdCount = evaluatedRows.filter(r => r.suggestionType === 'new_product').length;
 
       if (evaluatedRows.length > 0) {
         showToast(
-          'success',
-          `🧾 Ticket de ${detectedStore} Analizado`,
-          `${changedCount} precio(s) actualizado(s), ${newStoreCount} nueva(s) tienda(s) y ${newProdCount} producto(s) nuevo(s) sugerido(s).`
+          doubtCount > 0 ? 'warning' : 'success',
+          doubtCount > 0 ? `🧾 Ticket de ${detectedStore} — ${doubtCount} duda(s) por confirmar` : `🧾 Ticket de ${detectedStore} Analizado`,
+          doubtCount > 0
+            ? `${doubtCount} código(s)/producto(s) dudoso(s) NO se subirán hasta que los confirmes. Además: ${changedCount} precio(s), ${newStoreCount} tienda(s), ${newProdCount} nuevo(s).`
+            : `${changedCount} precio(s) actualizado(s), ${newStoreCount} nueva(s) tienda(s) y ${newProdCount} producto(s) nuevo(s) sugerido(s).`
         );
       } else {
         showToast('info', 'Ticket Cargado', parsed.summaryNote || 'Puedes añadir renglones del ticket manualmente abajo.');
@@ -557,7 +611,7 @@ export default function PriceComparatorModule({
     setReceiptStoreName(nextStore);
     const safeCatalog = sanitizeHouseholdList(householdItems);
     setReceiptRows(prev =>
-      prev.map(row => evaluateReceiptRow({ ...row, selected: undefined }, nextStore, safeCatalog))
+      prev.map(row => evaluateReceiptRow({ ...row, selected: row.needsClarification ? false : undefined }, nextStore, safeCatalog))
     );
   };
 
@@ -567,12 +621,59 @@ export default function PriceComparatorModule({
       prev.map(row => {
         if (row.id !== rowId) return row;
         const merged = { ...row, ...patch };
-        if ('matchedItemId' in patch || 'price' in patch || 'quantity' in patch || 'variety' in patch) {
+        // Linking to an existing product resolves ambiguity immediately
+        if ('matchedItemId' in patch && patch.matchedItemId && patch.matchedItemId !== '__NEW__') {
+          const linked = safeCatalog.find(it => it && it.id === patch.matchedItemId);
+          merged.userConfirmed = true;
+          merged.needsClarification = false;
+          if (linked && (!merged.name || isCrypticReceiptProductName(merged.name, merged.rawTicketText))) {
+            merged.name = linked.name;
+          }
+          merged.selected = true;
+          return evaluateReceiptRow(merged, receiptStoreName, safeCatalog);
+        }
+        if ('matchedItemId' in patch || 'price' in patch || 'quantity' in patch || 'variety' in patch || 'userConfirmed' in patch) {
           return evaluateReceiptRow(merged, receiptStoreName, safeCatalog);
         }
         return merged;
       })
     );
+  };
+
+  const handleConfirmReceiptRowName = (rowId, chosenName = null) => {
+    const safeCatalog = sanitizeHouseholdList(householdItems);
+    const target = receiptRows.find(r => r.id === rowId);
+    if (!target) return;
+    const finalName = String(chosenName !== null ? chosenName : target.name || '').trim();
+    if (!finalName || finalName.length < 2) {
+      showToast('warning', 'Escribe el Producto', 'Escribe un nombre entendible para este artículo del ticket antes de confirmarlo.');
+      return;
+    }
+    if (isCrypticReceiptProductName(finalName, target.rawTicketText) && chosenName === null) {
+      showToast('warning', 'Aún parece un código', `"${finalName}" todavía parece un código o abreviatura. Escribe el nombre real del producto para que tenga sentido al revisarlo después.`);
+      return;
+    }
+    setReceiptRows(prev =>
+      prev.map(row => {
+        if (row.id !== rowId) return row;
+        // Also see if the clarified name matches an existing product in the catalog!
+        const simCandidates = findSimilarHouseholdItems(finalName, safeCatalog, 1);
+        const autoMatchId = simCandidates.length > 0 && simCandidates[0].score >= 0.65 ? simCandidates[0].item.id : '__NEW__';
+        return evaluateReceiptRow(
+          {
+            ...row,
+            name: finalName,
+            matchedItemId: autoMatchId,
+            userConfirmed: true,
+            needsClarification: false,
+            selected: true
+          },
+          receiptStoreName,
+          safeCatalog
+        );
+      })
+    );
+    showToast('success', '✅ Producto Confirmado', `"${finalName}" quedó aclarado y listo para aplicarse al comparador.`);
   };
 
   const handleAddManualReceiptRow = () => {
@@ -588,6 +689,8 @@ export default function PriceComparatorModule({
         quantity: 1,
         unitLabel: 'pza',
         matchedItemId: '__NEW__',
+        userConfirmed: true,
+        needsClarification: false,
         selected: true
       },
       receiptStoreName || 'Supermercado',
@@ -597,13 +700,25 @@ export default function PriceComparatorModule({
   };
 
   const handleApplyReceiptSuggestions = () => {
-    const selectedRows = receiptRows.filter(
-      r => r.selected && String(r.name || '').trim() && safeNumber(r.price, 0) > 0
-    );
-    if (selectedRows.length === 0) {
-      showToast('warning', 'Sin Cambios Seleccionados', 'Selecciona al menos un producto con nombre y precio válido para aplicar.');
+    const unconfirmedSelected = receiptRows.filter(r => r.selected && r.needsClarification);
+    if (unconfirmedSelected.length > 0) {
+      showToast(
+        'warning',
+        'Confirma los productos con duda',
+        'Hay productos con códigos/abreviaturas sin confirmar. Escribe su nombre real o vincúlalos antes de guardarlos.'
+      );
       return;
     }
+
+    const selectedRows = receiptRows.filter(
+      r => r.selected && !r.needsClarification && String(r.name || '').trim() && safeNumber(r.price, 0) > 0
+    );
+    if (selectedRows.length === 0) {
+      showToast('warning', 'Sin Cambios Confirmados', 'Confirma o selecciona al menos un producto claro con nombre y precio válido para aplicar.');
+      return;
+    }
+
+    const remainingDoubts = receiptRows.filter(r => r.needsClarification);
 
     const cleanStore = String(receiptStoreName || '').trim() || 'Supermercado';
     const normStore = cleanStore.toLowerCase();
@@ -708,11 +823,21 @@ export default function PriceComparatorModule({
     if (addedStoresCount > 0) parts.push(`${addedStoresCount} tienda(s) agregada(s)`);
     if (createdProductsCount > 0) parts.push(`${createdProductsCount} producto(s) nuevo(s)`);
 
-    showToast('success', '🧾 Ticket Aplicado al Comparador', parts.join(' • ') || 'Cambios guardados.');
-    setIsReceiptScannerOpen(false);
-    setReceiptRows([]);
-    setReceiptImage('');
-    setReceiptSummaryNote('');
+    showToast(
+      'success',
+      '🧾 Ticket Aplicado al Comparador',
+      remainingDoubts.length > 0
+        ? `${parts.join(' • ')}. Quedan ${remainingDoubts.length} renglón(es) con duda sin subir por si quieres aclararlos o descartarlos.`
+        : (parts.join(' • ') || 'Cambios guardados.')
+    );
+    if (remainingDoubts.length > 0) {
+      setReceiptRows(remainingDoubts);
+    } else {
+      setIsReceiptScannerOpen(false);
+      setReceiptRows([]);
+      setReceiptImage('');
+      setReceiptSummaryNote('');
+    }
   };
 
   // Open Store & Equivalent Suggestions Explorer
@@ -2054,16 +2179,36 @@ export default function PriceComparatorModule({
 
           {/* Suggestions Summary & Review Table */}
           {(() => {
+            const doubtCount = receiptRows.filter(r => r.needsClarification).length;
             const changedCount = receiptRows.filter(r => r.suggestionType === 'price_changed').length;
             const newStoreCount = receiptRows.filter(r => r.suggestionType === 'new_store').length;
             const newProdCount = receiptRows.filter(r => r.suggestionType === 'new_product').length;
             const sameCount = receiptRows.filter(r => r.suggestionType === 'same_price').length;
-            const selectedCount = receiptRows.filter(r => r.selected).length;
+            const selectedCount = receiptRows.filter(r => r.selected && !r.needsClarification).length;
 
             return (
               <div className="space-y-3">
+                {doubtCount > 0 && (
+                  <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-500/45 text-xs text-amber-100 flex items-start gap-2.5 shadow-md">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <span className="font-extrabold text-amber-300 block">
+                        ❓ Hay {doubtCount} producto(s) con códigos o abreviaturas dudosas en el ticket
+                      </span>
+                      <span className="text-[11px] text-amber-100/90 leading-relaxed block">
+                        Para que no queden códigos sin sentido en tu comparador, <strong>no se subirán automáticamente</strong>. Dinos qué producto son (escribe su nombre real, elige una sugerencia o vincúlalos con uno existente) y pulsa <strong>&quot;✓ Confirmar&quot;</strong>, o quítalos si no deseas guardarlos.
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                    {doubtCount > 0 && (
+                      <span className="px-2.5 py-1 rounded-lg bg-rose-500/20 text-rose-200 border border-rose-500/45">
+                        ❓ Dudas por aclarar: {doubtCount}
+                      </span>
+                    )}
                     <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30">
                       💰 Precios actualizados: {changedCount}
                     </span>
@@ -2091,52 +2236,63 @@ export default function PriceComparatorModule({
                 </div>
 
                 {receiptRows.length > 0 ? (
-                  <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+                  <div className="space-y-2.5 max-h-[440px] overflow-y-auto pr-1">
                     {receiptRows.map(row => {
                       const isUp = row.priceDiff !== null && row.priceDiff > 0;
-                      const badgeMeta =
-                        row.suggestionType === 'price_changed'
-                          ? {
-                              label: isUp
-                                ? `📈 Subió +$${Math.abs(row.priceDiff).toFixed(2)} (antes $${row.previousPrice?.toFixed(2)})`
-                                : `📉 Bajó -$${Math.abs(row.priceDiff).toFixed(2)} (antes $${row.previousPrice?.toFixed(2)})`,
-                              cls: isUp
-                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
-                                : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                            }
-                          : row.suggestionType === 'new_store'
-                          ? {
-                              label: row.wasPendingStore
-                                ? '🏪 ¡Tienda Pendiente Verificada!'
-                                : '🏪 Agregar tienda a producto existente',
-                              cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                            }
-                          : row.suggestionType === 'same_price'
-                          ? {
-                              label: `✅ Mismo precio ($${row.previousPrice?.toFixed(2)})`,
-                              cls: 'bg-slate-800 text-slate-400 border-slate-700'
-                            }
-                          : {
-                              label: '🆕 Sugerencia: Agregar como producto nuevo',
-                              cls: 'bg-sky-500/15 text-sky-300 border-sky-500/35'
-                            };
+                      const isDoubt = Boolean(row.needsClarification);
+                      const badgeMeta = isDoubt
+                        ? {
+                            label: '❓ Duda / Código en ticket — Confirmar qué producto es (No se subirá tal cual)',
+                            cls: 'bg-amber-500/20 text-amber-200 border-amber-400/50'
+                          }
+                        : row.suggestionType === 'price_changed'
+                        ? {
+                            label: isUp
+                              ? `📈 Subió +$${Math.abs(row.priceDiff).toFixed(2)} (antes $${row.previousPrice?.toFixed(2)})`
+                              : `📉 Bajó -$${Math.abs(row.priceDiff).toFixed(2)} (antes $${row.previousPrice?.toFixed(2)})`,
+                            cls: isUp
+                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                              : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                          }
+                        : row.suggestionType === 'new_store'
+                        ? {
+                            label: row.wasPendingStore
+                              ? '🏪 ¡Tienda Pendiente Verificada!'
+                              : '🏪 Agregar tienda a producto existente',
+                            cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                          }
+                        : row.suggestionType === 'same_price'
+                        ? {
+                            label: `✅ Mismo precio ($${row.previousPrice?.toFixed(2)})`,
+                            cls: 'bg-slate-800 text-slate-400 border-slate-700'
+                          }
+                        : {
+                            label: row.userConfirmed
+                              ? '✅ Confirmado por ti — Agregar como producto nuevo'
+                              : '🆕 Sugerencia: Agregar como producto nuevo',
+                            cls: 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                          };
 
                       return (
                         <div
                           key={row.id}
                           className={`p-3 rounded-xl border transition-all space-y-2.5 ${
-                            row.selected
+                            isDoubt
+                              ? 'bg-amber-950/20 border-amber-500/60 shadow-md'
+                              : row.selected
                               ? 'bg-[#0b0c10] border-sky-500/40'
                               : 'bg-[#0b0c10]/50 border-slate-800/80 opacity-65'
                           }`}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <label className="flex items-center gap-2 cursor-pointer">
+                            <label className={`flex items-center gap-2 ${isDoubt ? 'cursor-not-allowed' : 'cursor-pointer'}`}>
                               <input
                                 type="checkbox"
-                                checked={Boolean(row.selected)}
+                                checked={Boolean(row.selected) && !isDoubt}
+                                disabled={isDoubt}
+                                title={isDoubt ? 'Primero confirma qué producto es este código/abreviatura' : 'Incluir al aplicar'}
                                 onChange={(e) => handleUpdateReceiptRowField(row.id, { selected: e.target.checked })}
-                                className="rounded border-slate-600 text-sky-400 focus:ring-sky-400"
+                                className="rounded border-slate-600 text-sky-400 focus:ring-sky-400 disabled:opacity-40"
                               />
                               <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${badgeMeta.cls}`}>
                                 {badgeMeta.label}
@@ -2145,7 +2301,7 @@ export default function PriceComparatorModule({
 
                             <div className="flex items-center gap-2">
                               {row.rawTicketText && (
-                                <span className="text-[10px] text-slate-500 font-mono truncate max-w-[200px]" title={row.rawTicketText}>
+                                <span className="text-[10px] text-slate-400 font-mono truncate max-w-[220px]" title={row.rawTicketText}>
                                   Ticket: &quot;{row.rawTicketText}&quot;
                                 </span>
                               )}
@@ -2153,12 +2309,56 @@ export default function PriceComparatorModule({
                                 type="button"
                                 onClick={() => setReceiptRows(prev => prev.filter(r => r.id !== row.id))}
                                 className="text-slate-500 hover:text-rose-400 cursor-pointer p-1"
-                                title="Quitar renglón"
+                                title="Quitar / Omitir renglón"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </div>
                           </div>
+
+                          {/* Doubt / Clarification Prompt Banner inside the Row */}
+                          {isDoubt && (
+                            <div className="p-2.5 rounded-lg bg-[#0b0c10]/90 border border-amber-500/35 space-y-2">
+                              <p className="text-[11px] text-amber-200 leading-relaxed flex items-start gap-1.5">
+                                <HelpCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                                <span>{row.clarificationQuestion}</span>
+                              </p>
+
+                              {Array.isArray(row.possibleInterpretations) && row.possibleInterpretations.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-[10px] text-slate-400 font-semibold">¿Te refieres a alguno de estos?</span>
+                                  {row.possibleInterpretations.map((guess, gIdx) => (
+                                    <button
+                                      key={gIdx}
+                                      type="button"
+                                      onClick={() => handleConfirmReceiptRowName(row.id, guess)}
+                                      className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-500/15 hover:bg-amber-500 text-amber-200 hover:text-[#0b0c10] border border-amber-500/40 cursor-pointer transition-all"
+                                    >
+                                      ✨ Usar &quot;{guess}&quot;
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleConfirmReceiptRowName(row.id)}
+                                  className="text-[10px] font-extrabold px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500 text-emerald-300 hover:text-[#0b0c10] border border-emerald-500/40 cursor-pointer transition-all flex items-center gap-1"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>Confirmar nombre editado abajo</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setReceiptRows(prev => prev.filter(r => r.id !== row.id))}
+                                  className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-300 hover:text-rose-300 border border-slate-700 cursor-pointer transition-all"
+                                >
+                                  Omitir este renglón
+                                </button>
+                              </div>
+                            </div>
+                          )}
 
                           <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                             <div className="sm:col-span-3">
