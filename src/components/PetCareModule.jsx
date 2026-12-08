@@ -63,8 +63,18 @@ export default function PetCareModule({
     ? petData.profile.name
     : 'Mona';
 
-  // Navigation tabs: 'routine' | 'daycare_hydro' | 'medications' | 'calendar' | 'profile'
-  const [activeTab, setActiveTab] = useState('routine');
+  // Navigation tabs: 'routine' | 'daycare_hydro' | 'medications' | 'calendar' | 'profile' (persisted across reloads)
+  const [activeTab, setActiveTabState] = useState(() => {
+    try {
+      const saved = localStorage.getItem('aura-tab-pet');
+      if (saved && ['routine', 'daycare_hydro', 'medications', 'calendar', 'profile'].includes(saved)) return saved;
+    } catch (e) {}
+    return 'routine';
+  });
+  const setActiveTab = (tab) => {
+    setActiveTabState(tab);
+    try { localStorage.setItem('aura-tab-pet', tab); } catch (e) {}
+  };
 
   // Filter for routine
   const [routineFilter, setRoutineFilter] = useState('all');

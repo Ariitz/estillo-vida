@@ -51,8 +51,14 @@ import {
   sanitizeNutritionList, 
   sanitizeNutritionProfile,
   sanitizeFrequentFood,
-  sanitizeDailyNutritionLog
+  sanitizeDailyNutritionLog,
+  sanitizeDailyNutritionLogList
 } from '../utils/sanitizers';
+import {
+  getLocalDateString,
+  parseLocalDate,
+  formatDisplayDate
+} from '../utils/dateUtils';
 
 export default function NutritionModule({
   nutritionMeals = [],
@@ -70,9 +76,40 @@ export default function NutritionModule({
   geminiApiKey = '',
   showToast
 }) {
-  // Current active date view (YYYY-MM-DD)
-  const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
-  const [selectedDate, setSelectedDate] = useState(todayStr);
+  // Current active date view (YYYY-MM-DD in local time, avoiding UTC rollover bugs)
+  const [todayStr, setTodayStr] = useState(() => getLocalDateString());
+  const [selectedDate, setSelectedDate] = useState(() => getLocalDateString());
+  const safeWaterIntake = Math.max(0, Math.round(safeNumber(waterIntake, 0)));
+
+  // Keep todayStr fresh across midnight or focus without needing a page refresh
+  useEffect(() => {
+    const syncLocalDay = () => {
+      const currentDay = getLocalDateString();
+      setTodayStr(prevToday => {
+        if (prevToday !== currentDay) {
+          setSelectedDate(prevSel => (prevSel === prevToday ? currentDay : prevSel));
+          return currentDay;
+        }
+        return prevToday;
+      });
+    };
+    const interval = setInterval(syncLocalDay, 60000);
+    window.addEventListener('focus', syncLocalDay);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', syncLocalDay);
+    };
+  }, []);
+
+  // Sanitized Daily Close History & current selected date closed status
+  const safeDailyLogs = useMemo(
+    () => sanitizeDailyNutritionLogList(dailyNutritionLogs),
+    [dailyNutritionLogs]
+  );
+  const closedDayLog = useMemo(
+    () => safeDailyLogs.find(l => l.date === selectedDate) || null,
+    [safeDailyLogs, selectedDate]
+  );
 
   // Profile & Goal Configuration
   const profile = useMemo(() => sanitizeNutritionProfile(nutritionProfile), [nutritionProfile]);
@@ -102,6 +139,9 @@ export default function NutritionModule({
   const [editingMeal, setEditingMeal] = useState(null);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [isDayCloseModalOpen, setIsDayCloseModalOpen] = useState(false);
+  const [clearMealsOnClose, setClearMealsOnClose] = useState(false);
+  const [resetWaterOnClose, setResetWaterOnClose] = useState(false);
+  const [showClosedHistory, setShowClosedHistory] = useState(false);
   const [activePhotoModal, setActivePhotoModal] = useState(null);
   const [isCalculatingTextIA, setIsCalculatingTextIA] = useState(false);
   const [saveAsFrequentChecked, setSaveAsFrequentChecked] = useState(false);
@@ -455,15 +495,27 @@ export default function NutritionModule({
     }
   };
 
-  // Quick activity calories burned
+  // Quick activity calories burned (reloads properly when selectedDate changes)
   const [extraBurnedKcal, setExtraBurnedKcal] = useState(() => {
-    const saved = localStorage.getItem(`aura-extra-burned-${selectedDate}`);
-    return saved ? parseInt(saved, 10) : 0;
+    const saved = localStorage.getItem(`aura-extra-burned-${getLocalDateString()}`);
+    return saved ? Math.max(0, parseInt(saved, 10) || 0) : 0;
   });
 
   useEffect(() => {
-    localStorage.setItem(`aura-extra-burned-${selectedDate}`, extraBurnedKcal.toString());
-  }, [extraBurnedKcal, selectedDate]);
+    const saved = localStorage.getItem(`aura-extra-burned-${selectedDate}`);
+    setExtraBurnedKcal(saved ? Math.max(0, parseInt(saved, 10) || 0) : 0);
+  }, [selectedDate]);
+
+  const updateExtraBurnedKcal = (valOrUpdater) => {
+    setExtraBurnedKcal(prev => {
+      const next = typeof valOrUpdater === 'function' ? valOrUpdater(prev) : valOrUpdater;
+      const safeVal = Math.max(0, Math.round(safeNumber(next, 0)));
+      try {
+        localStorage.setItem(`aura-extra-burned-${selectedDate}`, safeVal.toString());
+      } catch (e) {}
+      return safeVal;
+    });
+  };
 
   // Meal Excess & Hydration Compensation State
   const [expandedCompMealId, setExpandedCompMealId] = useState(null);
@@ -507,9 +559,15 @@ export default function NutritionModule({
     showToast('success', '💧 Agua Registrada', `Se sumaron +${amount} ml a tu hidratación de hoy${label ? ` (${label})` : ''}.`);
   };
 
+  const handleResetWaterInNutrition = () => {
+    if (typeof setWaterIntake !== 'function') return;
+    setWaterIntake(0);
+    showToast('warning', '💧 Agua Reiniciada', 'Se restableció el contador de agua a 0 ml en toda la app.');
+  };
+
   const handleApplyExerciseCompensation = (exercise, extraWaterMl = 0) => {
     const burned = Math.max(20, Math.round(exercise.kcalBurned || 150));
-    setExtraBurnedKcal(prev => Math.max(0, safeNumber(prev, 0) + burned));
+    updateExtraBurnedKcal(prev => Math.max(0, safeNumber(prev, 0) + burned));
     if (extraWaterMl > 0 && typeof setWaterIntake === 'function') {
       setWaterIntake(prev => Math.max(0, safeNumber(prev, 0) + extraWaterMl));
       showToast(
@@ -542,15 +600,28 @@ export default function NutritionModule({
     glycemicImpact: 'medium'
   });
 
-  // Body scroll lock on modals
+  // Body scroll lock & Escape key handler on modals
   useEffect(() => {
-    if (editingMeal || isManualModalOpen || isProfileModalOpen || isDayCloseModalOpen || activePhotoModal) {
-      const prev = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = prev;
-      };
-    }
+    const hasModal = Boolean(editingMeal || isManualModalOpen || isProfileModalOpen || isDayCloseModalOpen || activePhotoModal);
+    if (!hasModal) return;
+
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleKeyDown = (e) => {
+      if (e.key !== 'Escape') return;
+      if (activePhotoModal) setActivePhotoModal(null);
+      else if (isDayCloseModalOpen) setIsDayCloseModalOpen(false);
+      else if (isProfileModalOpen) setIsProfileModalOpen(false);
+      else if (editingMeal) setEditingMeal(null);
+      else if (isManualModalOpen) setIsManualModalOpen(false);
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = prev;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
   }, [editingMeal, isManualModalOpen, isProfileModalOpen, isDayCloseModalOpen, activePhotoModal]);
 
   // Filter meals for selected date
@@ -628,16 +699,16 @@ export default function NutritionModule({
       return acc + Math.round(excess * 0.6) + Math.round(safeNumber(m.protein, 0) * 1.5);
     }, 0);
     const totalGoalMl = Math.min(3500, Math.max(2000, baseByWeight + Math.round(extraFromMeals / 50) * 50));
-    const remainingMl = Math.max(0, totalGoalMl - safeNumber(waterIntake, 0));
+    const remainingMl = Math.max(0, totalGoalMl - safeWaterIntake);
     const remainingGlasses = Math.ceil(remainingMl / 250);
-    const progressPct = Math.min(100, Math.round((safeNumber(waterIntake, 0) / totalGoalMl) * 100));
+    const progressPct = Math.min(100, Math.max(0, Math.round((safeWaterIntake / totalGoalMl) * 100)));
     return {
       totalGoalMl,
       remainingMl,
       remainingGlasses,
       progressPct
     };
-  }, [weight, dayMeals, waterIntake, profile.dailyCalorieTarget]);
+  }, [weight, dayMeals, safeWaterIntake, profile.dailyCalorieTarget]);
 
   // Active Excess / Compensation Calculator for the Dashboard
   const activeDashboardCompensation = useMemo(() => {
@@ -749,12 +820,12 @@ export default function NutritionModule({
       latestMeal: latest,
       todayCalories: dailyTotals.calories,
       dailyCalorieTarget: profile.dailyCalorieTarget,
-      waterIntake: waterIntake,
+      waterIntake: safeWaterIntake,
       waterGoal: dailyWaterRecommendation.totalGoalMl,
       tdee: metabolicStats.tdee,
       weightKg: safeNumber(weight, 65)
     });
-  }, [dayMeals, dailyTotals.calories, profile.dailyCalorieTarget, waterIntake, dailyWaterRecommendation.totalGoalMl, metabolicStats.tdee, weight]);
+  }, [dayMeals, dailyTotals.calories, profile.dailyCalorieTarget, safeWaterIntake, dailyWaterRecommendation.totalGoalMl, metabolicStats.tdee, weight]);
 
   // Handle Photo Upload with Multimodal Gemini Vision
   const handlePhotoUpload = async (e) => {
@@ -1217,48 +1288,111 @@ export default function NutritionModule({
 
   // Day Close & Next Day Reset Execution
   const handleConfirmDayClose = () => {
-    // Generate intelligent next-day improvement tip
-    let improvement = '';
-    if (dailyTotals.protein < profile.targetProtein * 0.75) {
-      improvement = 'Mañana aumenta tu consumo de proteína en el desayuno (huevos, yogur griego, tofu) para mantener saciedad sostenida.';
-    } else if (waterIntake < 1500) {
-      improvement = 'Tu ingesta de agua fue baja hoy. Mañana ten un termo de 1L en tu escritorio antes del mediodía.';
-    } else if (metabolicStats.netBalance > 100) {
-      improvement = 'Tuviste un ligero superávit. Mañana añade una caminata de 20 min y opta por una cena con mayor volumen vegetal.';
-    } else {
-      improvement = '¡Día impecable en déficit calórico! Mantén la misma cadencia mañana y cuida tus 7-8 horas de descanso.';
-    }
-
-    const logEntry = {
-      id: `log-${selectedDate}`,
-      date: selectedDate,
-      caloriesConsumed: dailyTotals.calories,
-      caloriesBurned: metabolicStats.workoutKcal,
-      tdee: metabolicStats.tdee,
-      netBalance: metabolicStats.netBalance,
-      projectedGramsDelta: metabolicStats.projectedGramsDelta,
-      waterMl: waterIntake,
-      mealsCount: dayMeals.length,
-      summaryNotes: `Consumo: ${dailyTotals.calories} kcal | Balance: ${metabolicStats.netBalance} kcal (${metabolicStats.projectedGramsDelta} g)`,
-      improvementTip: improvement,
-      closedAt: new Date().toISOString()
-    };
-
-    const sanitizedLog = sanitizeDailyNutritionLog(logEntry);
-    if (sanitizedLog) {
-      setDailyNutritionLogs(prev => {
-        const filtered = (Array.isArray(prev) ? prev : []).filter(l => l.date !== selectedDate);
-        return [sanitizedLog, ...filtered];
-      });
-    }
-
-    showToast('success', '¡Día Cerrado con Éxito!', `Balance guardado: ${metabolicStats.projectedGramsDelta > 0 ? '+' : ''}${metabolicStats.projectedGramsDelta} g.`);
+    // Always close the modal immediately so it never stays stuck on screen
     setIsDayCloseModalOpen(false);
 
-    // If closing today, navigate to fresh view or inform user
-    if (selectedDate === todayStr) {
-      showToast('info', 'Nuevo Inicio', 'Listo para registrar tu siguiente jornada.');
+    try {
+      // Generate intelligent next-day improvement tip
+      let improvement = '';
+      if (dailyTotals.protein < profile.targetProtein * 0.75) {
+        improvement = 'Mañana aumenta tu consumo de proteína en el desayuno (huevos, yogur griego, tofu) para mantener saciedad sostenida.';
+      } else if (safeWaterIntake < 1500) {
+        improvement = 'Tu ingesta de agua fue baja hoy. Mañana ten un termo de 1L en tu escritorio antes del mediodía.';
+      } else if (metabolicStats.netBalance > 100) {
+        improvement = 'Tuviste un ligero superávit. Mañana añade una caminata de 20 min y opta por una cena con mayor volumen vegetal.';
+      } else {
+        improvement = '¡Día impecable en déficit calórico! Mantén la misma cadencia mañana y cuida tus 7-8 horas de descanso.';
+      }
+
+      const logEntry = {
+        id: `log-${selectedDate}`,
+        date: selectedDate,
+        caloriesConsumed: dailyTotals.calories,
+        caloriesBurned: metabolicStats.workoutKcal,
+        tdee: metabolicStats.tdee,
+        netBalance: metabolicStats.netBalance,
+        projectedGramsDelta: metabolicStats.projectedGramsDelta,
+        waterMl: safeWaterIntake,
+        mealsCount: dayMeals.length,
+        summaryNotes: `Consumo: ${dailyTotals.calories} kcal | Balance: ${metabolicStats.netBalance} kcal (${metabolicStats.projectedGramsDelta} g)`,
+        improvementTip: improvement,
+        closedAt: new Date().toISOString()
+      };
+
+      const sanitizedLog = sanitizeDailyNutritionLog(logEntry);
+      if (sanitizedLog && typeof setDailyNutritionLogs === 'function') {
+        setDailyNutritionLogs(prev => {
+          const filtered = (Array.isArray(prev) ? prev : []).filter(l => l.date !== selectedDate);
+          const nextLogs = [sanitizedLog, ...filtered];
+          try {
+            localStorage.setItem('aura-nutrition-logs', JSON.stringify(nextLogs));
+            localStorage.setItem('aura-last-updated', Date.now().toString());
+          } catch (e) {}
+          return nextLogs;
+        });
+      }
+
+      // Optional immediate reset of today's logged meals & extra burned kcal so user sees a clean slate right away
+      if (clearMealsOnClose && typeof setNutritionMeals === 'function') {
+        setNutritionMeals(prev => {
+          const remaining = (Array.isArray(prev) ? prev : []).filter(m => m && m.date !== selectedDate);
+          try {
+            localStorage.setItem('aura-nutrition-meals', JSON.stringify(remaining));
+            localStorage.setItem('aura-last-updated', Date.now().toString());
+          } catch (e) {}
+          return remaining;
+        });
+        updateExtraBurnedKcal(0);
+      }
+
+      // Optional immediate water reset across the entire app
+      if (resetWaterOnClose && typeof setWaterIntake === 'function') {
+        setWaterIntake(0);
+      }
+
+      const resetSummary = [
+        clearMealsOnClose ? 'balance limpio en 0' : null,
+        resetWaterOnClose ? 'agua reiniciada a 0 ml' : null
+      ].filter(Boolean).join(' y ');
+
+      showToast(
+        'success',
+        '¡Día Cerrado con Éxito!',
+        `Balance guardado (${metabolicStats.projectedGramsDelta > 0 ? '+' : ''}${metabolicStats.projectedGramsDelta} g)${resetSummary ? ` • ${resetSummary}` : ''}.`
+      );
+    } catch (err) {
+      console.error('Error closing nutrition day:', err);
+      showToast('error', 'Error al Guardar Cierre', 'No se pudo guardar el resumen del día.');
     }
+  };
+
+  const handleClearDayBalance = () => {
+    if (!window.confirm(`¿Deseas limpiar las comidas y el gasto extra registrados el ${selectedDate} para empezar el balance en 0? (Tu cierre guardado en el historial se conservará).`)) return;
+    if (typeof setNutritionMeals === 'function') {
+      setNutritionMeals(prev => {
+        const remaining = (Array.isArray(prev) ? prev : []).filter(m => m && m.date !== selectedDate);
+        try {
+          localStorage.setItem('aura-nutrition-meals', JSON.stringify(remaining));
+          localStorage.setItem('aura-last-updated', Date.now().toString());
+        } catch (e) {}
+        return remaining;
+      });
+    }
+    updateExtraBurnedKcal(0);
+    showToast('info', '🧹 Balance Limpiado', `El registro de comidas del ${selectedDate} se reinició en 0.`);
+  };
+
+  const handleDeleteDailyLog = (logDate) => {
+    if (typeof setDailyNutritionLogs !== 'function') return;
+    setDailyNutritionLogs(prev => {
+      const nextLogs = (Array.isArray(prev) ? prev : []).filter(l => l && l.date !== logDate);
+      try {
+        localStorage.setItem('aura-nutrition-logs', JSON.stringify(nextLogs));
+        localStorage.setItem('aura-last-updated', Date.now().toString());
+      } catch (e) {}
+      return nextLogs;
+    });
+    showToast('info', 'Cierre Eliminado', `Se quitó el cierre guardado del ${logDate}.`);
   };
 
   // Group meals by mealType
@@ -1296,10 +1430,11 @@ export default function NutritionModule({
         <div className="flex items-center gap-2 flex-wrap">
           <div className="flex items-center bg-[#0b0c10] border border-slate-800 rounded-lg p-1">
             <button
+              type="button"
               onClick={() => {
-                const d = new Date(selectedDate);
+                const d = parseLocalDate(selectedDate) || new Date();
                 d.setDate(d.getDate() - 1);
-                setSelectedDate(d.toISOString().split('T')[0]);
+                setSelectedDate(getLocalDateString(d));
               }}
               className="p-1 rounded text-slate-400 hover:text-slate-200 cursor-pointer"
               title="Día anterior"
@@ -1307,15 +1442,21 @@ export default function NutritionModule({
               <ChevronLeft className="w-4 h-4" />
             </button>
 
-            <span className="text-xs font-bold px-2 text-slate-200">
+            <button
+              type="button"
+              onClick={() => setSelectedDate(todayStr)}
+              className="text-xs font-bold px-2 text-slate-200 hover:text-[#e0a96d] cursor-pointer transition-colors"
+              title="Ir a hoy"
+            >
               {selectedDate === todayStr ? 'Hoy' : selectedDate}
-            </span>
+            </button>
 
             <button
+              type="button"
               onClick={() => {
-                const d = new Date(selectedDate);
+                const d = parseLocalDate(selectedDate) || new Date();
                 d.setDate(d.getDate() + 1);
-                setSelectedDate(d.toISOString().split('T')[0]);
+                setSelectedDate(getLocalDateString(d));
               }}
               className="p-1 rounded text-slate-400 hover:text-slate-200 cursor-pointer"
               title="Día siguiente"
@@ -1325,15 +1466,37 @@ export default function NutritionModule({
           </div>
 
           <button
+            type="button"
             onClick={() => setIsDayCloseModalOpen(true)}
-            className="px-3 py-2 bg-[#0b0c10] hover:bg-[#e0a96d]/10 border border-[#e0a96d]/30 text-[#e0a96d] rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all shadow"
+            className={`px-3 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all shadow border ${
+              closedDayLog
+                ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                : 'bg-[#0b0c10] hover:bg-[#e0a96d]/10 border-[#e0a96d]/30 text-[#e0a96d]'
+            }`}
             title="Cerrar día, ver balance final y recomendaciones para mañana"
           >
-            <BarChart2 className="w-3.5 h-3.5" />
-            <span>Cerrar Día & Balance</span>
+            {closedDayLog ? <CheckCircle2 className="w-3.5 h-3.5" /> : <BarChart2 className="w-3.5 h-3.5" />}
+            <span>{closedDayLog ? 'Balance Cerrado' : 'Cerrar Día & Balance'}</span>
           </button>
 
+          {safeDailyLogs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowClosedHistory(prev => !prev)}
+              className={`px-2.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all border ${
+                showClosedHistory
+                  ? 'bg-[#e0a96d]/20 border-[#e0a96d]/50 text-[#e0a96d]'
+                  : 'bg-[#0b0c10] hover:bg-slate-800 border-slate-800 text-slate-300'
+              }`}
+              title="Ver historial de días cerrados"
+            >
+              <Calendar className="w-3.5 h-3.5" />
+              <span>Historial ({safeDailyLogs.length})</span>
+            </button>
+          )}
+
           <button
+            type="button"
             onClick={() => setIsProfileModalOpen(true)}
             className="p-2 rounded-lg bg-[#0b0c10] hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer transition-colors"
             title="Configurar Metas y Déficit"
@@ -1342,6 +1505,48 @@ export default function NutritionModule({
           </button>
         </div>
       </div>
+
+      {/* CLOSED DAY STATUS BANNER (Appears immediately upon closing day balance) */}
+      {closedDayLog && (
+        <div className="bg-emerald-950/25 border border-emerald-500/35 rounded-2xl p-4 shadow-lg flex flex-col md:flex-row md:items-center justify-between gap-3 animate-fade-in">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-extrabold text-emerald-300 font-outfit flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>Día Cerrado y Guardado en Historial ({closedDayLog.date})</span>
+              </span>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                {closedDayLog.projectedGramsDelta > 0 ? '+' : ''}{closedDayLog.projectedGramsDelta} g • {closedDayLog.caloriesConsumed} kcal • 💧 {closedDayLog.waterMl} ml
+              </span>
+            </div>
+            {closedDayLog.improvementTip && (
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                🎯 {closedDayLog.improvementTip}
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {dayMeals.length > 0 && (
+              <button
+                type="button"
+                onClick={handleClearDayBalance}
+                className="px-2.5 py-1.5 rounded-lg bg-[#0b0c10] hover:bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px] font-bold cursor-pointer transition-colors"
+                title="Limpiar las comidas de hoy para iniciar en 0 (el cierre queda guardado en Historial)"
+              >
+                Limpiar Balance de Hoy
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handleDeleteDailyLog(closedDayLog.date)}
+              className="px-2.5 py-1.5 rounded-lg bg-[#0b0c10] hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold cursor-pointer transition-colors"
+              title="Quitar el sello de día cerrado"
+            >
+              Quitar Cierre
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* ========================================== */}
       {/* 1. HERO METABOLIC DASHBOARD & GRAMS DELTA */}
@@ -1527,7 +1732,7 @@ export default function NutritionModule({
                 <span>Sugerencia de Agua Hoy</span>
               </span>
               <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                {Math.max(0, Math.round(safeNumber(waterIntake, 0)))} / {dailyWaterRecommendation.totalGoalMl} ml ({dailyWaterRecommendation.progressPct}%)
+                {safeWaterIntake} / {dailyWaterRecommendation.totalGoalMl} ml ({dailyWaterRecommendation.progressPct}%)
               </span>
             </div>
 
@@ -1558,7 +1763,7 @@ export default function NutritionModule({
               className="flex-1 py-2 px-3 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all"
             >
               <Droplet className="w-3.5 h-3.5" />
-              <span>+250 ml (1 vaso)</span>
+              <span>+250 ml</span>
             </button>
             <button
               type="button"
@@ -1567,6 +1772,15 @@ export default function NutritionModule({
             >
               <Plus className="w-3.5 h-3.5" />
               <span>+500 ml</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleResetWaterInNutrition}
+              className="py-2 px-3 rounded-xl bg-[#0b0c10] hover:bg-rose-500/10 text-rose-400 border border-rose-500/25 hover:border-rose-500/45 text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-all"
+              title="Reiniciar contador de agua a 0 ml"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset</span>
             </button>
           </div>
         </div>
@@ -2723,6 +2937,75 @@ export default function NutritionModule({
       </div>
 
       {/* ========================================== */}
+      {/* 4.5. CLOSED DAYS BALANCE HISTORY */}
+      {/* ========================================== */}
+      {showClosedHistory && safeDailyLogs.length > 0 && (
+        <div className="bg-[#171a24] border border-[#e0a96d]/25 rounded-2xl p-5 shadow-xl space-y-3 animate-fade-in">
+          <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+            <h3 className="text-sm font-extrabold text-slate-100 font-outfit flex items-center gap-2">
+              <BarChart2 className="w-4 h-4 text-[#e0a96d]" />
+              <span>Historial de Cierres & Balances Guardados ({safeDailyLogs.length})</span>
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowClosedHistory(false)}
+              className="text-slate-400 hover:text-slate-200 p-1 rounded-lg hover:bg-slate-800 cursor-pointer"
+              title="Ocultar historial"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {safeDailyLogs.map(log => (
+              <div
+                key={log.id || log.date}
+                className="bg-[#0b0c10] border border-slate-800 rounded-xl p-3.5 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDate(log.date)}
+                    className="text-xs font-bold text-[#e0a96d] hover:underline cursor-pointer"
+                  >
+                    📅 {formatDisplayDate(log.date)} ({log.date})
+                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <span className={`text-[11px] font-extrabold px-2 py-0.5 rounded-full border ${
+                      log.projectedGramsDelta <= 0
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                        : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                    }`}>
+                      {log.projectedGramsDelta > 0 ? '+' : ''}{log.projectedGramsDelta} g
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteDailyLog(log.date)}
+                      className="text-slate-500 hover:text-rose-400 p-1 rounded cursor-pointer"
+                      title="Eliminar cierre del historial"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2 text-[10px] font-semibold text-slate-300">
+                  <span className="px-2 py-0.5 rounded bg-rose-500/10 text-rose-300">Consumidas: {log.caloriesConsumed} kcal</span>
+                  <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300">TDEE: {log.tdee} kcal</span>
+                  <span className="px-2 py-0.5 rounded bg-sky-500/10 text-sky-300">💧 {log.waterMl} ml</span>
+                  <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300">{log.mealsCount} comidas</span>
+                </div>
+                {log.improvementTip && (
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    💡 {log.improvementTip}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ========================================== */}
       {/* 5. MODAL: MANUAL ADD MEAL */}
       {/* ========================================== */}
       {isManualModalOpen && createPortal(
@@ -3222,8 +3505,16 @@ export default function NutritionModule({
       {/* 7. MODAL: DAY CLOSE & NEXT DAY RESET */}
       {/* ========================================== */}
       {isDayCloseModalOpen && createPortal(
-        <div className="fixed inset-0 bg-[#0b0c10]/85 backdrop-blur-md z-[9999] flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
-          <div className="bg-[#171a24] border border-[#e0a96d]/30 rounded-2xl max-w-lg w-full p-6 shadow-2xl animate-modal-pop my-auto max-h-[90vh] flex flex-col">
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setIsDayCloseModalOpen(false);
+          }}
+          className="fixed inset-0 bg-[#0b0c10]/85 backdrop-blur-md z-[9999] flex items-center justify-center p-4 sm:p-6 overflow-y-auto"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-[#171a24] border border-[#e0a96d]/30 rounded-2xl max-w-lg w-full p-6 shadow-2xl animate-modal-pop my-auto max-h-[90vh] flex flex-col"
+          >
             <div className="flex justify-between items-center border-b border-slate-800 pb-3 shrink-0">
               <div className="flex items-center gap-2">
                 <div className="p-2 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
@@ -3238,6 +3529,7 @@ export default function NutritionModule({
                 type="button"
                 onClick={() => setIsDayCloseModalOpen(false)}
                 className="text-slate-400 hover:text-slate-200 cursor-pointer p-1 rounded-lg hover:bg-slate-800"
+                aria-label="Cerrar ventana de balance"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -3282,7 +3574,7 @@ export default function NutritionModule({
                 </div>
                 <div className="bg-[#0b0c10] p-2.5 rounded-xl border border-slate-800">
                   <span className="text-[10px] text-slate-400 block">Agua Registrada</span>
-                  <span className="text-sm font-bold text-sky-400">{waterIntake} ml</span>
+                  <span className="text-sm font-bold text-sky-400">{safeWaterIntake} ml</span>
                 </div>
               </div>
 
@@ -3295,12 +3587,38 @@ export default function NutritionModule({
                 <p className="text-xs text-slate-200 leading-relaxed">
                   {dailyTotals.protein < profile.targetProtein * 0.75 
                     ? '🎯 Tu ingesta de proteína estuvo por debajo del objetivo. Mañana procura incluir 25-30g de proteína en tu desayuno para blindar tu masa muscular y controlar antojos.'
-                    : waterIntake < 1600
+                    : safeWaterIntake < 1600
                     ? '🎯 Tu hidratación fue menor a 1.6L. Mañana bebe un vaso de agua al despertar y mantén una botella cerca para optimizar tu gasto calórico basal.'
                     : metabolicStats.netBalance > 100
                     ? '🎯 Para compensar el superávit, mañana agrega una caminata de 20-30 min y da prioridad a ensaladas voluminosas en la cena.'
                     : '🎯 ¡Excelente adherencia! Para mañana mantén la misma estructura de comidas y asegúrate de dormir entre 7 y 8 horas.'}
                 </p>
+              </div>
+
+              {/* Optional Immediate Clean-Slate Actions upon Closing */}
+              <div className="bg-[#0b0c10] border border-slate-800 rounded-xl p-3 space-y-2">
+                <label className="flex items-start gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={clearMealsOnClose}
+                    onChange={(e) => setClearMealsOnClose(e.target.checked)}
+                    className="mt-0.5 accent-[#e0a96d] cursor-pointer"
+                  />
+                  <span>
+                    Limpiar las comidas y gasto extra de este día al guardar (tu resumen se conserva en Historial y el balance queda en 0 al instante).
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={resetWaterOnClose}
+                    onChange={(e) => setResetWaterOnClose(e.target.checked)}
+                    className="mt-0.5 accent-sky-400 cursor-pointer"
+                  />
+                  <span>
+                    Reiniciar también el contador de agua a 0 ml en toda la app.
+                  </span>
+                </label>
               </div>
             </div>
 
@@ -3330,8 +3648,16 @@ export default function NutritionModule({
       {/* 8. MODAL: PROFILE & DEFICIT SETTINGS */}
       {/* ========================================== */}
       {isProfileModalOpen && createPortal(
-        <div className="fixed inset-0 bg-[#0b0c10]/85 backdrop-blur-md z-[9999] flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
-          <div className="bg-[#171a24] border border-[#e0a96d]/30 rounded-2xl max-w-md w-full p-6 shadow-2xl animate-modal-pop my-auto max-h-[90vh] flex flex-col">
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setIsProfileModalOpen(false);
+          }}
+          className="fixed inset-0 bg-[#0b0c10]/85 backdrop-blur-md z-[9999] flex items-center justify-center p-4 sm:p-6 overflow-y-auto"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-[#171a24] border border-[#e0a96d]/30 rounded-2xl max-w-md w-full p-6 shadow-2xl animate-modal-pop my-auto max-h-[90vh] flex flex-col"
+          >
             <div className="flex justify-between items-center border-b border-slate-800 pb-3 shrink-0">
               <h4 className="text-base font-bold text-slate-100 font-outfit flex items-center gap-2">
                 <Sliders className="w-4 h-4 text-[#e0a96d]" />
@@ -3380,7 +3706,7 @@ export default function NutritionModule({
                   <input
                     type="number"
                     value={extraBurnedKcal}
-                    onChange={(e) => setExtraBurnedKcal(Math.max(0, parseInt(e.target.value, 10) || 0))}
+                    onChange={(e) => updateExtraBurnedKcal(Math.max(0, parseInt(e.target.value, 10) || 0))}
                     placeholder="0"
                     className="w-full bg-[#0b0c10] border border-[#e0a96d]/20 rounded-lg py-2 px-3 text-slate-100 text-xs focus:outline-none"
                   />
@@ -3452,11 +3778,19 @@ export default function NutritionModule({
           onClick={() => setActivePhotoModal(null)}
           className="fixed inset-0 bg-black/90 backdrop-blur-md z-[9999] flex items-center justify-center p-4 cursor-pointer"
         >
-          <div className="relative max-w-2xl max-h-[85vh] rounded-2xl overflow-hidden border border-[#e0a96d]/40 shadow-2xl">
-            <img src={activePhotoModal} alt="Foto de comida" className="w-full h-full object-contain" />
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-2xl max-h-[85vh] rounded-2xl overflow-hidden border border-[#e0a96d]/40 shadow-2xl"
+          >
+            <img
+              src={typeof activePhotoModal === 'string' ? activePhotoModal : activePhotoModal.image}
+              alt={typeof activePhotoModal === 'string' ? 'Foto de comida' : (activePhotoModal.title || 'Foto')}
+              className="w-full h-full object-contain"
+            />
             <button
+              type="button"
               onClick={() => setActivePhotoModal(null)}
-              className="absolute top-3 right-3 p-2 rounded-full bg-black/60 text-white hover:bg-black/90"
+              className="absolute top-3 right-3 p-2 rounded-full bg-black/60 text-white hover:bg-black/90 cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>

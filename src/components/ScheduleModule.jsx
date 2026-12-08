@@ -67,8 +67,18 @@ export default function ScheduleModule({
   setActiveModule,
   onAskCopilotProduct
 }) {
-  // Navigation Tabs: 'daily' | 'selfcare'
-  const [activeTab, setActiveTab] = useState('daily');
+  // Navigation Tabs: 'daily' | 'selfcare' | 'bag' (persisted across reloads)
+  const [activeTab, setActiveTabState] = useState(() => {
+    try {
+      const saved = localStorage.getItem('aura-tab-schedule');
+      if (saved && ['daily', 'selfcare', 'bag'].includes(saved)) return saved;
+    } catch (e) {}
+    return 'daily';
+  });
+  const setActiveTab = (tab) => {
+    setActiveTabState(tab);
+    try { localStorage.setItem('aura-tab-schedule', tab); } catch (e) {}
+  };
   const [similarPrompt, setSimilarPrompt] = useState(null);
   
   // Daily Schedule state

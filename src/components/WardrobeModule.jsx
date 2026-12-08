@@ -53,7 +53,17 @@ export default function WardrobeModule({
   const safeWardrobe = sanitizeWardrobeList(wardrobe);
   const safeCustomOutfits = sanitizeCustomOutfitList(customOutfits);
 
-  const [activeTab, setActiveTab] = useState('closet'); // 'closet' | 'stylist' | 'outfits'
+  const [activeTab, setActiveTabState] = useState(() => {
+    try {
+      const saved = localStorage.getItem('aura-tab-wardrobe');
+      if (saved && ['closet', 'stylist', 'outfits'].includes(saved)) return saved;
+    } catch (e) {}
+    return 'closet';
+  }); // 'closet' | 'stylist' | 'outfits'
+  const setActiveTab = (tab) => {
+    setActiveTabState(tab);
+    try { localStorage.setItem('aura-tab-wardrobe', tab); } catch (e) {}
+  };
   const [categoryFilter, setCategoryFilter] = useState('all');
   
   // Add garment form

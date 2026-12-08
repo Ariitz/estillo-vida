@@ -26,7 +26,8 @@ import {
   Scale,
   Droplets,
   PawPrint,
-  ShoppingBag
+  ShoppingBag,
+  RotateCcw
 } from 'lucide-react';
 
 // Firebase Client SDK
@@ -461,13 +462,70 @@ const initialHealthSymptoms = [
   }
 ];
 
+const VALID_MODULES = [
+  'schedule',
+  'pet',
+  'nutrition',
+  'aromatherapy',
+  'copilot',
+  'health',
+  'comparator',
+  'experiences',
+  'wardrobe',
+  'manuals',
+  'timers',
+  'sync'
+];
+
+const getInitialActiveModule = () => {
+  try {
+    const hashMod = window.location.hash.replace(/^#\/?/, '').split('?')[0].trim();
+    if (hashMod && VALID_MODULES.includes(hashMod)) {
+      return hashMod;
+    }
+    const saved = localStorage.getItem('aura-active-module');
+    if (saved && VALID_MODULES.includes(saved)) {
+      return saved;
+    }
+  } catch (e) {
+    console.warn('Could not read initial active module:', e);
+  }
+  return 'schedule';
+};
+
 export default function App() {
-  // Navigation & UI States
-  const [activeModule, setActiveModule] = useState('schedule');
+  // Navigation & UI States (persisted across page reloads via URL hash + localStorage)
+  const [activeModule, setActiveModule] = useState(getInitialActiveModule);
   const [copilotInitialPrompt, setCopilotInitialPrompt] = useState('');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [toasts, setToasts] = useState([]);
+  const toastSeqRef = useRef(0);
+
+  // Persist active tab across reloads and keep URL hash in sync
+  useEffect(() => {
+    if (!VALID_MODULES.includes(activeModule)) return;
+    try {
+      localStorage.setItem('aura-active-module', activeModule);
+      const targetHash = `#${activeModule}`;
+      if (window.location.hash !== targetHash) {
+        window.history.replaceState(null, '', targetHash);
+      }
+    } catch (e) {
+      console.warn('Could not persist active module:', e);
+    }
+  }, [activeModule]);
+
+  useEffect(() => {
+    const handleHashChange = () => {
+      const hashMod = window.location.hash.replace(/^#\/?/, '').split('?')[0].trim();
+      if (hashMod && VALID_MODULES.includes(hashMod)) {
+        setActiveModule(hashMod);
+      }
+    };
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, []);
 
   // Persistent States loaded from localStorage (with presets fallback)
   const [weight, setWeight] = useState(() => {
@@ -491,7 +549,16 @@ export default function App() {
       const rawNext = typeof valOrUpdater === 'function' ? valOrUpdater(safePrev) : valOrUpdater;
       const numNext = Number(rawNext);
       if (!Number.isFinite(numNext)) return safePrev;
-      return Math.max(0, Math.round(numNext));
+      const clamped = Math.max(0, Math.round(numNext));
+      try {
+        const now = Date.now();
+        lastLocalUpdateRef.current = now;
+        localStorage.setItem('aura-water', clamped.toString());
+        localStorage.setItem('aura-last-updated', now.toString());
+      } catch (e) {
+        console.warn('Could not immediately persist water intake:', e);
+      }
+      return clamped;
     });
   };
 
@@ -831,8 +898,8 @@ export default function App() {
       localStorage.setItem('aura-height', h.toString());
     }
     if (data.waterIntake !== undefined) {
-      const wt = safeNumber(data.waterIntake, 0);
-      setWaterIntake(wt);
+      const wt = Math.max(0, Math.round(safeNumber(data.waterIntake, 0)));
+      setRawWaterIntake(wt);
       localStorage.setItem('aura-water', wt.toString());
     }
     if (Array.isArray(data.schedule)) {
@@ -938,6 +1005,9 @@ export default function App() {
         localStorage.setItem('aura-last-updated', cloudTimestamp.toString());
         
         setAllStatesFromData(cloudData);
+        setTimeout(() => {
+          isRemoteUpdateRef.current = false;
+        }, 150);
         const timeStr = new Date().toLocaleTimeString();
         setLastSyncTime(timeStr);
         showToast('success', 'Sincronizado', 'Datos descargados de la nube con éxito.');
@@ -1001,6 +1071,10 @@ export default function App() {
           safeSetLocalStorage('aura-last-updated', cloudTimestamp.toString());
           setAllStatesFromData(cloudData);
           setLastSyncTime(new Date().toLocaleTimeString());
+          // Guard against isRemoteUpdateRef staying stuck true if state values were identical
+          setTimeout(() => {
+            isRemoteUpdateRef.current = false;
+          }, 150);
         }
       }
     }, (error) => {
@@ -1009,6 +1083,96 @@ export default function App() {
 
     return () => unsubscribe();
   }, [db, isSyncActive, firebaseConfig.syncKey]);
+
+  // Cross-tab & window-focus localStorage sync (so resetting water or closing nutrition balance reflects immediately across tabs)
+  useEffect(() => {
+    const syncFromStorageKey = (key, rawValue) => {
+      if (rawValue === null || rawValue === undefined) return;
+      try {
+        if (key === 'aura-water') {
+          const wt = Math.max(0, Math.round(safeNumber(rawValue, 0)));
+          isRemoteUpdateRef.current = true;
+          setRawWaterIntake(wt);
+          setTimeout(() => { isRemoteUpdateRef.current = false; }, 100);
+        } else if (key === 'aura-weight') {
+          const w = safeNumber(rawValue, 92.0);
+          if (w > 0) {
+            isRemoteUpdateRef.current = true;
+            setWeight(w);
+            setTimeout(() => { isRemoteUpdateRef.current = false; }, 100);
+          }
+        } else if (key === 'aura-height') {
+          const h = safeNumber(rawValue, 1.60);
+          if (h > 0) {
+            isRemoteUpdateRef.current = true;
+            setHeight(h);
+            setTimeout(() => { isRemoteUpdateRef.current = false; }, 100);
+          }
+        } else if (key === 'aura-nutrition-meals') {
+          const parsed = JSON.parse(rawValue);
+          if (Array.isArray(parsed)) {
+            isRemoteUpdateRef.current = true;
+            setNutritionMeals(sanitizeNutritionList(parsed));
+            setTimeout(() => { isRemoteUpdateRef.current = false; }, 100);
+          }
+        } else if (key === 'aura-nutrition-logs') {
+          const parsed = JSON.parse(rawValue);
+          if (Array.isArray(parsed)) {
+            isRemoteUpdateRef.current = true;
+            setDailyNutritionLogs(sanitizeDailyNutritionLogList(parsed));
+            setTimeout(() => { isRemoteUpdateRef.current = false; }, 100);
+          }
+        } else if (key === 'aura-nutrition-profile') {
+          const parsed = JSON.parse(rawValue);
+          if (parsed && typeof parsed === 'object') {
+            isRemoteUpdateRef.current = true;
+            setNutritionProfile(sanitizeNutritionProfile(parsed));
+            setTimeout(() => { isRemoteUpdateRef.current = false; }, 100);
+          }
+        } else if (key === 'aura-schedule') {
+          const parsed = JSON.parse(rawValue);
+          if (Array.isArray(parsed)) {
+            isRemoteUpdateRef.current = true;
+            setSchedule(sanitizeScheduleList(parsed));
+            setTimeout(() => { isRemoteUpdateRef.current = false; }, 100);
+          }
+        }
+      } catch (err) {
+        console.warn('Cross-tab storage sync parse error:', err);
+      }
+    };
+
+    const handleStorageEvent = (e) => {
+      if (!e || !e.key) return;
+      if (e.key === 'aura-last-updated') {
+        const ts = parseInt(e.newValue || '0', 10);
+        if (ts > lastLocalUpdateRef.current) lastLocalUpdateRef.current = ts;
+        return;
+      }
+      syncFromStorageKey(e.key, e.newValue);
+    };
+
+    const handleFocusSync = () => {
+      try {
+        const storedTs = parseInt(localStorage.getItem('aura-last-updated') || '0', 10);
+        if (storedTs > lastLocalUpdateRef.current) {
+          lastLocalUpdateRef.current = storedTs;
+          syncFromStorageKey('aura-water', localStorage.getItem('aura-water'));
+          syncFromStorageKey('aura-nutrition-meals', localStorage.getItem('aura-nutrition-meals'));
+          syncFromStorageKey('aura-nutrition-logs', localStorage.getItem('aura-nutrition-logs'));
+        }
+      } catch (err) {
+        console.warn('Focus sync error:', err);
+      }
+    };
+
+    window.addEventListener('storage', handleStorageEvent);
+    window.addEventListener('focus', handleFocusSync);
+    return () => {
+      window.removeEventListener('storage', handleStorageEvent);
+      window.removeEventListener('focus', handleFocusSync);
+    };
+  }, []);
 
   // Debounced Auto-Sync on change (Protects against pushing unedited defaults)
   useEffect(() => {
@@ -1118,7 +1282,8 @@ export default function App() {
   // TOAST FEEDBACK HANDLERS
   // ==========================================
   const showToast = (type, title, message) => {
-    const id = Date.now();
+    toastSeqRef.current += 1;
+    const id = `${Date.now()}-${toastSeqRef.current}`;
     setToasts((prev) => [...prev, { id, type, title, message }]);
   };
 
@@ -1284,6 +1449,18 @@ export default function App() {
                   className="flex-1 bg-[#0b0c10] hover:bg-[#e0a96d]/5 border border-[#e0a96d]/15 text-[9px] font-bold py-1 px-1 rounded text-center transition-colors cursor-pointer text-slate-300"
                 >
                   +500ml
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWaterIntake(0);
+                    showToast('warning', 'Agua Reiniciada', 'Se reinició el contador de agua a 0 ml.');
+                  }}
+                  className="bg-[#0b0c10] hover:bg-rose-500/10 border border-rose-500/20 hover:border-rose-500/40 text-rose-400 text-[9px] font-bold py-1 px-1.5 rounded flex items-center justify-center transition-colors cursor-pointer"
+                  title="Reiniciar contador de agua a 0 ml"
+                  aria-label="Reiniciar contador de agua"
+                >
+                  <RotateCcw className="w-3 h-3" />
                 </button>
               </div>
             </div>

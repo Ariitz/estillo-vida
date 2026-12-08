@@ -3,7 +3,7 @@ import { X, CheckCircle, Info, AlertTriangle, AlertCircle } from 'lucide-react';
 
 export default function Toast({ toasts, onClose }) {
   return (
-    <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none">
+    <div className="fixed bottom-5 right-5 z-[10050] flex flex-col gap-2 max-w-sm w-full pointer-events-none">
       {toasts.map((toast) => (
         <ToastItem key={toast.id} toast={toast} onClose={onClose} />
       ))}

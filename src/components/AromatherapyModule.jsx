@@ -55,8 +55,18 @@ export default function AromatherapyModule({
   geminiApiKey = '',
   showToast = () => {}
 }) {
-  // Active Tab: 'boticario' | 'mood' | 'scanner' | 'recetario' | 'seguridad'
-  const [activeTab, setActiveTab] = useState('boticario');
+  // Active Tab: 'boticario' | 'mood' | 'scanner' | 'recetario' | 'seguridad' (persisted across reloads)
+  const [activeTab, setActiveTabState] = useState(() => {
+    try {
+      const saved = localStorage.getItem('aura-tab-aromatherapy');
+      if (saved && ['boticario', 'mood', 'scanner', 'recetario', 'seguridad'].includes(saved)) return saved;
+    } catch (e) {}
+    return 'boticario';
+  });
+  const setActiveTab = (tab) => {
+    setActiveTabState(tab);
+    try { localStorage.setItem('aura-tab-aromatherapy', tab); } catch (e) {}
+  };
 
   // ============================================================================
   // TAB 1: BOTICARIO & INVENTARIO STATE
