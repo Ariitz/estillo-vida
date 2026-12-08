@@ -106,8 +106,228 @@ export default function NutritionModule({
   const [isCalculatingTextIA, setIsCalculatingTextIA] = useState(false);
   const [saveAsFrequentChecked, setSaveAsFrequentChecked] = useState(false);
   const [frequentSearch, setFrequentSearch] = useState('');
+  const [isFrequentManagerOpen, setIsFrequentManagerOpen] = useState(false);
+  const [isCalculatingFrequentIA, setIsCalculatingFrequentIA] = useState(false);
+  const [frequentDraft, setFrequentDraft] = useState({
+    name: '',
+    mealType: 'breakfast',
+    calories: '',
+    protein: '',
+    carbs: '',
+    fat: '',
+    fiber: '',
+    notes: ''
+  });
 
   const frequentFoods = useMemo(() => profile.frequentFoods || [], [profile.frequentFoods]);
+
+  // Smart suggestions for frequent foods:
+  // 1) Meals from user's own history not yet saved as frequent (sorted by frequency & recency)
+  // 2) Helpful common staples (Yogurt, Granola, Café, etc.) that she can save or customize 1 by 1
+  const frequentSuggestions = useMemo(() => {
+    const savedNames = new Set(
+      frequentFoods.map(f => String(f.name || '').toLowerCase().trim())
+    );
+
+    const historyMap = new Map();
+    (Array.isArray(nutritionMeals) ? nutritionMeals : []).forEach(m => {
+      if (!m || !m.name || m.isMultiMealBatch || m.mealType === 'full_day') return;
+      const cleanName = String(m.name).trim();
+      const key = cleanName.toLowerCase();
+      if (!key || savedNames.has(key)) return;
+      if (historyMap.has(key)) {
+        const entry = historyMap.get(key);
+        entry.count += 1;
+      } else {
+        historyMap.set(key, {
+          source: 'history',
+          count: 1,
+          name: cleanName,
+          mealType: ['breakfast', 'lunch', 'dinner', 'snack'].includes(m.mealType) ? m.mealType : 'breakfast',
+          calories: safeNumber(m.calories, 0),
+          protein: safeNumber(m.protein, 0),
+          carbs: safeNumber(m.carbs, 0),
+          fat: safeNumber(m.fat, 0),
+          fiber: safeNumber(m.fiber, 0),
+          notes: m.notes || ''
+        });
+      }
+    });
+
+    const fromHistory = Array.from(historyMap.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 6);
+
+    const starterTemplates = [
+      {
+        source: 'template',
+        count: 0,
+        name: 'Yogurt Griego Natural sin Azúcar (150g)',
+        mealType: 'breakfast',
+        calories: 110,
+        protein: 15,
+        carbs: 6,
+        fat: 2,
+        fiber: 0,
+        notes: 'Personaliza con tu marca favorita'
+      },
+      {
+        source: 'template',
+        count: 0,
+        name: 'Granola Artesanal / Sin Azúcar (30g / 3 cdas)',
+        mealType: 'breakfast',
+        calories: 135,
+        protein: 4,
+        carbs: 18,
+        fat: 5,
+        fiber: 3,
+        notes: 'Personaliza con tu granola habitual'
+      },
+      {
+        source: 'template',
+        count: 0,
+        name: 'Café Latte / Capuccino con Leche Deslactosada Light',
+        mealType: 'breakfast',
+        calories: 95,
+        protein: 6,
+        carbs: 11,
+        fat: 2,
+        fiber: 0,
+        notes: 'Sin jarabes añadidos'
+      },
+      {
+        source: 'template',
+        count: 0,
+        name: '2 Huevos Revueltos con Espinaca',
+        mealType: 'breakfast',
+        calories: 190,
+        protein: 14,
+        carbs: 2,
+        fat: 14,
+        fiber: 1,
+        notes: 'Alta proteína para desayuno'
+      },
+      {
+        source: 'template',
+        count: 0,
+        name: 'Fruta Picada / Frutos Rojos (1 taza)',
+        mealType: 'snack',
+        calories: 70,
+        protein: 1,
+        carbs: 17,
+        fat: 0,
+        fiber: 4,
+        notes: 'Ideal para combinar con yogurt y granola'
+      }
+    ].filter(t => !savedNames.has(t.name.toLowerCase().trim()));
+
+    return {
+      fromHistory,
+      templates: starterTemplates
+    };
+  }, [frequentFoods, nutritionMeals]);
+
+  const handleCalculateFrequentDraftWithIA = async () => {
+    const query = frequentDraft.name.trim();
+    if (!query) {
+      showToast('warning', 'Escribe el Alimento', 'Escribe tu yogur, granola o comida (ej. "Yogurt griego Oikos natural 150g") antes de calcular.');
+      return;
+    }
+    try {
+      setIsCalculatingFrequentIA(true);
+      showToast('info', 'Calculando Macros con IA', `Estimando calorías y macros de "${query}"...`);
+      const res = await analyzeMealText(query, geminiApiKey);
+      setFrequentDraft(prev => ({
+        ...prev,
+        name: res.dishName || prev.name,
+        mealType: ['breakfast', 'lunch', 'dinner', 'snack'].includes(res.mealType) ? res.mealType : prev.mealType,
+        calories: res.calories !== undefined ? String(res.calories) : prev.calories,
+        protein: res.macros?.protein !== undefined ? String(res.macros.protein) : prev.protein,
+        carbs: res.macros?.carbs !== undefined ? String(res.macros.carbs) : prev.carbs,
+        fat: res.macros?.fat !== undefined ? String(res.macros.fat) : prev.fat,
+        fiber: res.macros?.fiber !== undefined ? String(res.macros.fiber) : prev.fiber
+      }));
+      showToast('success', '✨ Listo para Guardar', `Estimado: ${res.calories} kcal. Revisa los datos y pulsa "Guardar este alimento".`);
+    } catch (err) {
+      showToast('warning', 'Estimación IA', err.message || 'No se pudo calcular automáticamente; puedes escribir las calorías manualmente.');
+    } finally {
+      setIsCalculatingFrequentIA(false);
+    }
+  };
+
+  const handleSaveFrequentDraftOneByOne = (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    const cleanName = frequentDraft.name.trim();
+    if (!cleanName) {
+      showToast('warning', 'Nombre Requerido', 'Escribe el nombre o marca del alimento frecuente.');
+      return;
+    }
+    handleSaveFrequentFood({
+      name: cleanName,
+      mealType: frequentDraft.mealType || 'breakfast',
+      calories: parseInt(frequentDraft.calories, 10) || 0,
+      protein: parseInt(frequentDraft.protein, 10) || 0,
+      carbs: parseInt(frequentDraft.carbs, 10) || 0,
+      fat: parseInt(frequentDraft.fat, 10) || 0,
+      fiber: parseInt(frequentDraft.fiber, 10) || 0,
+      notes: frequentDraft.notes || ''
+    });
+    setFrequentDraft({
+      name: '',
+      mealType: frequentDraft.mealType || 'breakfast',
+      calories: '',
+      protein: '',
+      carbs: '',
+      fat: '',
+      fiber: '',
+      notes: ''
+    });
+  };
+
+  const handleSaveSingleDetectedMeal = (dm, idx) => {
+    if (!dm) return;
+    const mType = ['breakfast', 'lunch', 'dinner', 'snack'].includes(dm.mealType) ? dm.mealType : 'lunch';
+    const kcalVal = Math.max(0, parseInt(dm.calories, 10) || 300);
+    const protVal = Math.max(0, parseInt(dm.macros?.protein, 10) || 18);
+    const carbsVal = Math.max(0, parseInt(dm.macros?.carbs, 10) || 30);
+    const fatVal = Math.max(0, parseInt(dm.macros?.fat, 10) || 10);
+    const fiberVal = Math.max(0, parseInt(dm.macros?.fiber, 10) || 3);
+    const comp = calculateMealHydrationAndCompensation({
+      calories: kcalVal,
+      carbs: carbsVal,
+      protein: protVal,
+      fat: fatVal,
+      targetMealKcal: getMealIdealBudget(mType, false),
+      weightKg: safeNumber(weight, 65)
+    });
+
+    const created = sanitizeNutritionMeal({
+      id: `meal-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 4)}`,
+      date: selectedDate,
+      time: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
+      name: dm.dishName || `Alimento ${idx + 1}`,
+      mealType: mType,
+      isMultiMealBatch: false,
+      calories: kcalVal,
+      protein: protVal,
+      carbs: carbsVal,
+      fat: fatVal,
+      fiber: fiberVal,
+      satietyScore: 7.5,
+      glycemicImpact: 'medium',
+      recommendedWaterMl: comp.recommendedWaterMl,
+      compensationExercises: comp.exercises,
+      weightLossVerdict: 'Guardado individualmente.',
+      weightLossTips: [`Acompaña con ${comp.recommendedWaterMl} ml de agua.`]
+    });
+    if (!created) return;
+    setNutritionMeals(prev => [created, ...(Array.isArray(prev) ? prev : [])]);
+    setManualForm(prev => ({
+      ...prev,
+      detectedMeals: (prev.detectedMeals || []).filter((_, i) => i !== idx)
+    }));
+    showToast('success', '✅ Alimento Guardado', `Se registró "${created.name}" (${created.calories} kcal).`);
+  };
 
   const updateFrequentFoods = (nextList) => {
     const updatedProfile = sanitizeNutritionProfile({
@@ -1501,7 +1721,7 @@ export default function NutritionModule({
         </div>
 
         {/* Frequent / Repeated Foods Quick-Log Strip ("Yogurt, Granola y Repetidos") */}
-        <div className="bg-[#0b0c10]/90 border border-[#e0a96d]/20 rounded-xl p-3 space-y-2">
+        <div className="bg-[#0b0c10]/90 border border-[#e0a96d]/20 rounded-xl p-3.5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] font-bold text-[#e0a96d] flex items-center gap-1.5">
               <Star className="w-3.5 h-3.5 fill-[#e0a96d] text-[#e0a96d]" />
@@ -1509,21 +1729,32 @@ export default function NutritionModule({
             </span>
             <button
               type="button"
-              onClick={() => {
-                setSaveAsFrequentChecked(true);
-                setIsManualModalOpen(true);
-              }}
-              className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-[#e0a96d]/15 hover:bg-[#e0a96d]/25 text-[#e0a96d] border border-[#e0a96d]/30 cursor-pointer transition-colors"
+              onClick={() => setIsFrequentManagerOpen(prev => !prev)}
+              className={`text-[10px] font-bold px-2.5 py-1 rounded-lg border cursor-pointer transition-colors flex items-center gap-1 ${
+                isFrequentManagerOpen
+                  ? 'bg-[#e0a96d] text-[#0b0c10] border-[#e0a96d]'
+                  : 'bg-[#e0a96d]/15 hover:bg-[#e0a96d]/25 text-[#e0a96d] border-[#e0a96d]/30'
+              }`}
             >
-              + Guardar Nuevo Repetido (ej. Yogurt / Granola)
+              {isFrequentManagerOpen ? (
+                <>
+                  <X className="w-3 h-3" />
+                  <span>Cerrar Gestor de Frecuentes</span>
+                </>
+              ) : (
+                <>
+                  <Plus className="w-3 h-3" />
+                  <span>Agregar Uno por Uno / Ver Sugerencias</span>
+                </>
+              )}
             </button>
           </div>
 
-          {frequentFoods.length === 0 ? (
+          {frequentFoods.length === 0 && !isFrequentManagerOpen ? (
             <p className="text-[11px] text-slate-400">
-              Guarda tu yogur, granola, café o comidas repetidas aquí (o pulsa ⭐ en cualquier comida ya registrada) para registrarlos o combinarlos en 1 clic sin volver a escribirlos.
+              Guarda tu yogur, granola, café o comidas repetidas <strong>uno por uno</strong> desde sugerencias o manualmente (o pulsa ⭐ en cualquier comida ya registrada) para registrarlos o combinarlos en 1 clic.
             </p>
-          ) : (
+          ) : frequentFoods.length > 0 && (
             <div className="flex flex-wrap gap-2">
               {frequentFoods.map(ff => (
                 <div
@@ -1562,6 +1793,170 @@ export default function NutritionModule({
                   </button>
                 </div>
               ))}
+            </div>
+          )}
+
+          {/* Expandable Panel: Save Frequent Foods 1-by-1 (Suggestions + Manual Add without logging today) */}
+          {isFrequentManagerOpen && (
+            <div className="pt-3 border-t border-slate-800 space-y-3.5 animate-fade-in">
+              {/* 1. Smart Suggestions from History & Common Staples (save one by one) */}
+              {(frequentSuggestions.fromHistory.length > 0 || frequentSuggestions.templates.length > 0) && (
+                <div className="space-y-2">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-sky-400" />
+                    <span>
+                      {frequentSuggestions.fromHistory.length > 0
+                        ? 'Sugerencias según tus comidas registradas (guarda uno por uno o personaliza):'
+                        : 'Sugerencias base (guarda uno por uno o personaliza con tu marca exacta):'}
+                    </span>
+                  </span>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {[...frequentSuggestions.fromHistory, ...frequentSuggestions.templates].slice(0, 6).map((sug, sIdx) => (
+                      <div
+                        key={`sug-${sIdx}-${sug.name}`}
+                        className="flex items-center justify-between gap-2 bg-[#171a24] border border-slate-800 hover:border-[#e0a96d]/35 rounded-xl px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] font-bold text-slate-100 truncate">{sug.name}</span>
+                            {sug.source === 'history' && sug.count > 1 && (
+                              <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 shrink-0">
+                                {sug.count}x
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[10px] text-slate-400 block">
+                            <strong className="text-[#e0a96d]">{sug.calories} kcal</strong> • P:{sug.protein}g C:{sug.carbs}g G:{sug.fat}g
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFrequentDraft({
+                                name: sug.name,
+                                mealType: sug.mealType || 'breakfast',
+                                calories: String(sug.calories || 0),
+                                protein: String(sug.protein || 0),
+                                carbs: String(sug.carbs || 0),
+                                fat: String(sug.fat || 0),
+                                fiber: String(sug.fiber || 0),
+                                notes: sug.notes || ''
+                              });
+                              showToast('info', '✏️ Listo para Personalizar', `Edita la marca o porción de "${sug.name}" abajo y guárdalo.`);
+                            }}
+                            className="px-2 py-1 rounded-lg bg-[#0b0c10] hover:bg-slate-800 border border-slate-700 text-slate-300 text-[10px] font-bold cursor-pointer"
+                            title="Cargar abajo para cambiar marca o calorías antes de guardar"
+                          >
+                            ✏️
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSaveFrequentFood(sug)}
+                            className="px-2.5 py-1 rounded-lg bg-[#e0a96d]/20 hover:bg-[#e0a96d] text-[#e0a96d] hover:text-[#0b0c10] border border-[#e0a96d]/40 text-[10px] font-extrabold cursor-pointer transition-colors"
+                            title="Guardar solo este alimento en Mis Frecuentes"
+                          >
+                            ⭐ Guardar
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 2. Manual 1-by-1 Frequent Food Creator (without logging it as eaten today) */}
+              <form
+                onSubmit={handleSaveFrequentDraftOneByOne}
+                className="bg-[#171a24] border border-[#e0a96d]/25 rounded-xl p-3 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-slate-200 flex items-center gap-1.5">
+                    <Plus className="w-3.5 h-3.5 text-[#e0a96d]" />
+                    <span>Agregar Alimento Frecuente Manualmente (Uno por Uno)</span>
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    Solo lo guarda en favoritos (no lo suma a tus calorías de hoy)
+                  </span>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={frequentDraft.name}
+                    onChange={(e) => setFrequentDraft(prev => ({ ...prev, name: e.target.value }))}
+                    placeholder="Ej. Yogurt Griego Oikos Natural 150g (o tu granola específica)..."
+                    className="flex-1 bg-[#0b0c10] border border-[#e0a96d]/25 rounded-lg py-1.5 px-3 text-xs text-slate-100 focus:outline-none focus:border-[#e0a96d]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCalculateFrequentDraftWithIA}
+                    disabled={isCalculatingFrequentIA || !frequentDraft.name.trim()}
+                    className="px-3 py-1.5 rounded-lg bg-[#e0a96d]/20 hover:bg-[#e0a96d]/30 text-[#e0a96d] border border-[#e0a96d]/40 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    {isCalculatingFrequentIA ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Calculando...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Calcular con IA</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                  <select
+                    value={frequentDraft.mealType}
+                    onChange={(e) => setFrequentDraft(prev => ({ ...prev, mealType: e.target.value }))}
+                    className="bg-[#0b0c10] border border-slate-700 rounded-lg py-1.5 px-2 text-[11px] text-slate-200 cursor-pointer"
+                  >
+                    <option value="breakfast">🍳 Desayuno</option>
+                    <option value="lunch">🥗 Comida</option>
+                    <option value="dinner">🌙 Cena</option>
+                    <option value="snack">🍎 Snack</option>
+                  </select>
+                  <input
+                    type="number"
+                    placeholder="Kcal *"
+                    value={frequentDraft.calories}
+                    onChange={(e) => setFrequentDraft(prev => ({ ...prev, calories: e.target.value }))}
+                    className="bg-[#0b0c10] border border-[#e0a96d]/30 rounded-lg py-1.5 px-2 text-xs font-bold text-[#e0a96d] focus:outline-none"
+                  />
+                  <input
+                    type="number"
+                    placeholder="Prot (g)"
+                    value={frequentDraft.protein}
+                    onChange={(e) => setFrequentDraft(prev => ({ ...prev, protein: e.target.value }))}
+                    className="bg-[#0b0c10] border border-slate-700 rounded-lg py-1.5 px-2 text-xs text-indigo-300 focus:outline-none"
+                  />
+                  <input
+                    type="number"
+                    placeholder="Carbs (g)"
+                    value={frequentDraft.carbs}
+                    onChange={(e) => setFrequentDraft(prev => ({ ...prev, carbs: e.target.value }))}
+                    className="bg-[#0b0c10] border border-slate-700 rounded-lg py-1.5 px-2 text-xs text-amber-300 focus:outline-none"
+                  />
+                  <input
+                    type="number"
+                    placeholder="Grasa (g)"
+                    value={frequentDraft.fat}
+                    onChange={(e) => setFrequentDraft(prev => ({ ...prev, fat: e.target.value }))}
+                    className="bg-[#0b0c10] border border-slate-700 rounded-lg py-1.5 px-2 text-xs text-rose-300 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="btn-rose-gold py-1.5 px-3 rounded-lg text-xs font-extrabold cursor-pointer flex items-center justify-center gap-1 shadow"
+                  >
+                    <Star className="w-3.5 h-3.5" />
+                    <span>Guardar</span>
+                  </button>
+                </div>
+              </form>
             </div>
           )}
         </div>
@@ -2475,28 +2870,58 @@ export default function NutritionModule({
                   <span>📦 Subí lo que comí de golpe (fueron varias comidas, no una sola sentada)</span>
                 </label>
 
-                {Array.isArray(manualForm.detectedMeals) && manualForm.detectedMeals.length >= 2 && (
+                {Array.isArray(manualForm.detectedMeals) && manualForm.detectedMeals.length >= 1 && (
                   <div className="pt-1.5 border-t border-slate-800 space-y-2">
                     <span className="text-[10px] font-bold text-purple-300 block">
-                      ✨ Detectamos {manualForm.detectedMeals.length} alimentos de distintos momentos:
+                      ✨ Detectamos {manualForm.detectedMeals.length} alimento(s) — puedes guardarlos uno por uno o todos juntos:
                     </span>
-                    <div className="space-y-1">
+                    <div className="space-y-1.5">
                       {manualForm.detectedMeals.map((dm, idx) => (
-                        <div key={idx} className="flex items-center justify-between text-[10px] bg-[#171a24] px-2 py-1 rounded border border-slate-800">
-                          <span className="text-slate-200 truncate pr-2">
-                            {dm.mealType === 'breakfast' ? '🍳' : dm.mealType === 'dinner' ? '🌙' : dm.mealType === 'snack' ? '🍎' : '🥗'} {dm.dishName}
-                          </span>
-                          <span className="text-[#e0a96d] font-bold shrink-0">{dm.calories} kcal</span>
+                        <div key={idx} className="flex items-center justify-between gap-2 text-[10px] bg-[#171a24] px-2.5 py-1.5 rounded-lg border border-slate-800">
+                          <div className="min-w-0">
+                            <span className="text-slate-200 font-semibold block truncate">
+                              {dm.mealType === 'breakfast' ? '🍳' : dm.mealType === 'dinner' ? '🌙' : dm.mealType === 'snack' ? '🍎' : '🥗'} {dm.dishName}
+                            </span>
+                            <span className="text-[#e0a96d] font-bold">{dm.calories} kcal</span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleSaveFrequentFood({
+                                name: dm.dishName,
+                                mealType: dm.mealType,
+                                calories: dm.calories,
+                                protein: dm.macros?.protein || 0,
+                                carbs: dm.macros?.carbs || 0,
+                                fat: dm.macros?.fat || 0,
+                                fiber: dm.macros?.fiber || 0
+                              })}
+                              className="px-1.5 py-1 rounded bg-[#0b0c10] hover:bg-[#e0a96d]/20 text-[#e0a96d] border border-[#e0a96d]/30 cursor-pointer"
+                              title="Guardar como alimento frecuente"
+                            >
+                              ⭐
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSaveSingleDetectedMeal(dm, idx)}
+                              className="px-2 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 border border-emerald-500/40 font-bold cursor-pointer"
+                              title="Guardar solo este alimento en hoy"
+                            >
+                              + Guardar este
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleSaveDetectedSeparateMeals}
-                      className="w-full py-1.5 px-3 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 border border-purple-500/40 text-xs font-bold cursor-pointer transition-colors"
-                    >
-                      ✨ Guardar separados en sus tiempos de comida ({manualForm.detectedMeals.length})
-                    </button>
+                    {manualForm.detectedMeals.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={handleSaveDetectedSeparateMeals}
+                        className="w-full py-1.5 px-3 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 border border-purple-500/40 text-xs font-bold cursor-pointer transition-colors"
+                      >
+                        ✨ Guardar todos separados ({manualForm.detectedMeals.length})
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -2600,13 +3025,37 @@ export default function NutritionModule({
               </label>
             </div>
 
-            <div className="flex justify-end gap-2 pt-3 border-t border-slate-800 shrink-0">
+            <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-800 shrink-0">
               <button
                 type="button"
                 onClick={() => setIsManualModalOpen(false)}
-                className="border border-slate-700 hover:bg-slate-800 text-slate-300 text-xs font-bold py-2 px-4 rounded-lg cursor-pointer transition-colors"
+                className="border border-slate-700 hover:bg-slate-800 text-slate-300 text-xs font-bold py-2 px-3.5 rounded-lg cursor-pointer transition-colors"
               >
                 Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!manualForm.name.trim()) {
+                    showToast('warning', 'Nombre Requerido', 'Escribe el nombre del alimento para guardarlo en frecuentes.');
+                    return;
+                  }
+                  handleSaveFrequentFood({
+                    name: manualForm.name.trim(),
+                    mealType: manualForm.mealType === 'full_day' ? 'breakfast' : manualForm.mealType,
+                    calories: parseInt(manualForm.calories, 10) || 0,
+                    protein: parseInt(manualForm.protein, 10) || 0,
+                    carbs: parseInt(manualForm.carbs, 10) || 0,
+                    fat: parseInt(manualForm.fat, 10) || 0,
+                    fiber: parseInt(manualForm.fiber, 10) || 0,
+                    notes: manualForm.notes || ''
+                  });
+                }}
+                className="border border-[#e0a96d]/40 bg-[#e0a96d]/10 hover:bg-[#e0a96d]/20 text-[#e0a96d] text-xs font-bold py-2 px-3.5 rounded-lg cursor-pointer transition-colors flex items-center gap-1"
+                title="Guardar en Mis Frecuentes sin registrarlo como comida de hoy"
+              >
+                <Star className="w-3.5 h-3.5" />
+                <span>Solo Frecuente</span>
               </button>
               <button
                 type="submit"

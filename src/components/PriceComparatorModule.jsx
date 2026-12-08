@@ -699,6 +699,108 @@ export default function PriceComparatorModule({
     setReceiptRows(prev => [...prev, blank]);
   };
 
+  const handleApplySingleReceiptRow = (row) => {
+    if (!row) return;
+    if (row.needsClarification) {
+      showToast('warning', 'Confirma el producto primero', 'Escribe el nombre real o vincúlalo con uno existente antes de guardarlo.');
+      return;
+    }
+    const cleanName = String(row.name || '').trim();
+    const p = safeNumber(row.price, 0);
+    if (!cleanName || p <= 0) {
+      showToast('warning', 'Datos incompletos', 'Asegúrate de que tenga nombre y precio válido mayor a $0.');
+      return;
+    }
+
+    const cleanStore = String(receiptStoreName || '').trim() || 'Supermercado';
+    const normStore = cleanStore.toLowerCase();
+    const targetDate = receiptDate || getLocalDateString();
+    const q = Math.max(1, safeNumber(row.quantity, 1));
+    const varStr = String(row.variety || '').trim();
+    const storeEntry = {
+      storeName: cleanStore,
+      variety: varStr,
+      price: p,
+      quantity: q,
+      unitPrice: q > 0 ? p / q : 0,
+      updatedAt: targetDate
+    };
+
+    let actionLabel = 'agregado como producto nuevo';
+
+    setHouseholdItems(prev => {
+      let nextList = sanitizeHouseholdList(prev);
+
+      if (row.matchedItemId && row.matchedItemId !== '__NEW__') {
+        const targetIdx = nextList.findIndex(it => it && it.id === row.matchedItemId);
+        if (targetIdx >= 0) {
+          const targetItem = nextList[targetIdx];
+          const currentStores = Array.isArray(targetItem.stores) ? targetItem.stores : [];
+          const hadSameStore = currentStores.some(
+            s => s && String(s.storeName || '').toLowerCase().trim() === normStore
+          );
+          const filteredStores = currentStores.filter(s => {
+            if (!s) return false;
+            const sameSt = String(s.storeName || '').toLowerCase().trim() === normStore;
+            if (!sameSt) return true;
+            if (varStr && s.variety && normalizeString(s.variety) !== normalizeString(varStr)) {
+              return true;
+            }
+            return false;
+          });
+          const updatedStores = [...filteredStores, storeEntry];
+          const updatedPending = (Array.isArray(targetItem.pendingStores) ? targetItem.pendingStores : []).filter(
+            ps => ps && String(ps.storeName || '').toLowerCase().trim() !== normStore
+          );
+          const updatedSubproducts = Array.from(
+            new Set([...(Array.isArray(targetItem.subproducts) ? targetItem.subproducts : []), ...(varStr ? [varStr] : [])])
+          );
+          let nextVerdict = targetItem.repurchaseVerdict;
+          if (receiptMarkBought && (nextVerdict === 'need_to_buy' || nextVerdict === 'running_low')) {
+            nextVerdict = 'yes';
+          }
+          nextList[targetIdx] = sanitizeHouseholdItem({
+            ...targetItem,
+            stores: updatedStores,
+            pendingStores: updatedPending,
+            subproducts: updatedSubproducts,
+            preferredStore: targetItem.preferredStore || cleanStore,
+            repurchaseVerdict: nextVerdict
+          });
+          actionLabel = hadSameStore ? `precio actualizado en ${cleanStore}` : `tienda ${cleanStore} agregada`;
+        }
+      } else {
+        const created = sanitizeHouseholdItem({
+          id: `item-rcpt-${Date.now()}`,
+          name: cleanName,
+          category: row.category || 'Despensa',
+          stores: [storeEntry],
+          pendingStores: [],
+          subproducts: varStr ? [varStr] : [],
+          preferredStore: cleanStore,
+          repurchaseVerdict: 'yes',
+          notes: row.rawTicketText && row.rawTicketText !== cleanName
+            ? `Agregado desde ticket de ${cleanStore} (${row.rawTicketText}).`
+            : `Agregado desde ticket de ${cleanStore}.`
+        });
+        if (created) {
+          nextList = [created, ...nextList];
+        }
+      }
+
+      try {
+        localStorage.setItem('aura-household', JSON.stringify(nextList));
+        localStorage.setItem('aura-last-updated', Date.now().toString());
+      } catch (e) {
+        console.warn('Could not persist single receipt row immediately:', e);
+      }
+      return nextList;
+    });
+
+    setReceiptRows(prev => prev.filter(r => r.id !== row.id));
+    showToast('success', '✅ Guardado del Ticket', `"${cleanName}" (${actionLabel}).`);
+  };
+
   const handleApplyReceiptSuggestions = () => {
     const unconfirmedSelected = receiptRows.filter(r => r.selected && r.needsClarification);
     if (unconfirmedSelected.length > 0) {
@@ -2301,9 +2403,20 @@ export default function PriceComparatorModule({
 
                             <div className="flex items-center gap-2">
                               {row.rawTicketText && (
-                                <span className="text-[10px] text-slate-400 font-mono truncate max-w-[220px]" title={row.rawTicketText}>
+                                <span className="text-[10px] text-slate-400 font-mono truncate max-w-[200px]" title={row.rawTicketText}>
                                   Ticket: &quot;{row.rawTicketText}&quot;
                                 </span>
+                              )}
+                              {!isDoubt && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleApplySingleReceiptRow(row)}
+                                  className="text-[10px] font-extrabold px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500 text-emerald-300 hover:text-[#0b0c10] border border-emerald-500/35 cursor-pointer transition-all flex items-center gap-1 shrink-0"
+                                  title="Guardar solo este artículo en el comparador"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>Guardar este</span>
+                                </button>
                               )}
                               <button
                                 type="button"
