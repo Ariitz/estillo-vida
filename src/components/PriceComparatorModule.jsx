@@ -37,7 +37,10 @@ import {
   TrendingUp,
   ClipboardList,
   Scale,
-  Receipt
+  Receipt,
+  Ban,
+  Copy,
+  ShieldAlert
 } from 'lucide-react';
 import { compressImage, analyzeProductImage, analyzeReceiptImage, isCrypticReceiptProductName, suggestStoresAndEquivalents, suggestPossibleProducts, generateFallbackStoreSuggestions } from '../utils/geminiService';
 import { findSimilarity, findSimilarHouseholdItems, findHouseholdSimilarity, normalizeString, matchesFlexibleSearch, scoreHouseholdItemSearch } from '../utils/similarity';
@@ -244,6 +247,8 @@ export const deriveVarietySuggestion = (newName = '', mainName = '') => {
 export default function PriceComparatorModule({
   householdItems = [],
   setHouseholdItems,
+  schedule = [],
+  petData = {},
   showToast,
   geminiApiKey = ''
 }) {
@@ -318,6 +323,22 @@ export default function PriceComparatorModule({
   const [receiptRows, setReceiptRows] = useState([]);
   const [receiptMarkBought, setReceiptMarkBought] = useState(true);
   const receiptFileInputRef = useRef(null);
+
+  // 5. Supermarket Shopping List State ("Lista de Súper incluyendo productos a NO comprar para no comprarlos por error")
+  const [isShoppingListOpen, setIsShoppingListOpen] = useState(false);
+  const [shoppingStoreFilter, setShoppingStoreFilter] = useState('All');
+  const [includeRunningLowInList, setIncludeRunningLowInList] = useState(true);
+  const [includeWishlistInList, setIncludeWishlistInList] = useState(false);
+  const [includeDoNotBuyInCopy, setIncludeDoNotBuyInCopy] = useState(true);
+  const [shoppingCheckedIds, setShoppingCheckedIds] = useState({});
+  const [quickBuyName, setQuickBuyName] = useState('');
+  const [quickBuyCategory, setQuickBuyCategory] = useState('Alimentos');
+  const [quickBuyStore, setQuickBuyStore] = useState('');
+  const [quickDoNotBuyName, setQuickDoNotBuyName] = useState('');
+  const [quickDoNotBuyReason, setQuickDoNotBuyReason] = useState('');
+  const [doNotBuySearch, setDoNotBuySearch] = useState('');
+  const [showInlineDoNotBuyBanner, setShowInlineDoNotBuyBanner] = useState(true);
+  const [showStoreVisitDoNotBuyBanner, setShowStoreVisitDoNotBuyBanner] = useState(true);
 
   // Handle Photo Upload with Multimodal AI Vision
   const handlePhotoUpload = async (e) => {
@@ -1864,6 +1885,321 @@ export default function PriceComparatorModule({
   const needToBuyCount = safeItemsList.filter(i => i && i.repurchaseVerdict === 'need_to_buy').length;
   const runningLowCount = safeItemsList.filter(i => i && i.repurchaseVerdict === 'running_low').length;
   const buyLaterCount = safeItemsList.filter(i => i && i.repurchaseVerdict === 'buy_later').length;
+  const noBuyHouseholdCount = safeItemsList.filter(i => i && i.repurchaseVerdict === 'no').length;
+
+  // Unified "NO COMPRAR" catalog combining:
+  // 1) Household / Comparator items marked as repurchaseVerdict === 'no'
+  // 2) Specific varieties/brands rated as 'disliked' ("No me gustó") inside otherwise active products
+  // 3) Daily routine products marked as status === 'never'
+  // 4) Pet routine products marked as status === 'never'
+  const doNotBuyEntries = (() => {
+    const entries = [];
+    const seenKeys = new Set();
+
+    // 1. Household items marked as 'no' (No volver a comprar)
+    safeItemsList.forEach(item => {
+      if (!item) return;
+      if (item.repurchaseVerdict === 'no') {
+        const key = `prod::${normalizeString(item.name)}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          const itemStores = Array.from(new Set((item.stores || []).map(s => s.storeName).filter(Boolean)));
+          entries.push({
+            id: `dnb-h-${item.id}`,
+            householdItemId: item.id,
+            name: item.name,
+            variety: '',
+            category: item.category || 'Alacena',
+            reason: item.notes || '',
+            stores: itemStores,
+            sourceType: 'household',
+            sourceLabel: 'Alacena / Comparador'
+          });
+        }
+      }
+
+      // 2. Specific disliked brands/varieties inside an item
+      const opinions = item.varietyOpinions && typeof item.varietyOpinions === 'object' ? item.varietyOpinions : {};
+      Object.entries(opinions).forEach(([varName, opObj]) => {
+        if (!varName || !opObj || opObj.rating !== 'disliked') return;
+        const key = `var::${normalizeString(item.name)}::${normalizeString(varName)}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        const varStores = Array.from(new Set(
+          (item.stores || [])
+            .filter(s => (s.variety || '').toLowerCase().trim() === varName.toLowerCase().trim())
+            .map(s => s.storeName)
+            .filter(Boolean)
+        ));
+        entries.push({
+          id: `dnb-var-${item.id}-${varName}`,
+          householdItemId: item.id,
+          name: item.name,
+          variety: varName,
+          category: item.category || 'Alacena',
+          reason: opObj.opinion || 'Variedad / marca marcada como "No me gustó"',
+          stores: varStores,
+          sourceType: 'variety',
+          sourceLabel: 'Marca / Variedad descartada'
+        });
+      });
+    });
+
+    // 3. Daily routine products marked as 'never' (🚫 No volver a usar)
+    (Array.isArray(schedule) ? schedule : []).forEach(step => {
+      if (!step || !Array.isArray(step.products)) return;
+      step.products.forEach(prod => {
+        if (!prod || prod.status !== 'never' || !prod.name) return;
+        const key = `prod::${normalizeString(prod.name)}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        entries.push({
+          id: `dnb-sched-${step.id}-${prod.id || prod.name}`,
+          householdItemId: null,
+          name: prod.name,
+          variety: '',
+          category: 'Rutina Diaria',
+          reason: `Marcado como "No volver a usar" en tu rutina (${step.title || 'Rutina Diaria'}).`,
+          stores: [],
+          sourceType: 'schedule',
+          sourceLabel: 'Rutina Diaria'
+        });
+      });
+    });
+
+    // 4. Pet care routine products marked as 'never'
+    const petRoutine = Array.isArray(petData?.dailyRoutine) ? petData.dailyRoutine : [];
+    petRoutine.forEach(step => {
+      if (!step || !Array.isArray(step.products)) return;
+      step.products.forEach(prod => {
+        if (!prod || prod.status !== 'never' || !prod.name) return;
+        const key = `prod::${normalizeString(prod.name)}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        entries.push({
+          id: `dnb-pet-${step.id}-${prod.id || prod.name}`,
+          householdItemId: null,
+          name: prod.name,
+          variety: '',
+          category: 'Mascota',
+          reason: `Marcado como "No volver a usar" en rutina de ${petData?.profile?.name || 'Mona'} (${step.title || 'Cuidado'}).`,
+          stores: [],
+          sourceType: 'pet',
+          sourceLabel: `Mascota (${petData?.profile?.name || 'Mona'})`
+        });
+      });
+    });
+
+    return entries;
+  })();
+
+  // Detect if a typed product name (and optional variety) matches a "NO COMPRAR" entry
+  const findMatchingDoNotBuy = (queryName = '', queryVariety = '') => {
+    const cleanQ = normalizeString(queryName);
+    const cleanVar = normalizeString(queryVariety);
+    if (cleanQ.length < 2 && cleanVar.length < 2) return [];
+
+    return doNotBuyEntries.filter(entry => {
+      const eName = normalizeString(entry.name);
+      const eVar = normalizeString(entry.variety);
+      if (entry.sourceType === 'variety') {
+        const nameMatch = cleanQ.length >= 2 && (eName.includes(cleanQ) || cleanQ.includes(eName));
+        const varMatch = (cleanVar.length >= 2 && eVar && (eVar.includes(cleanVar) || cleanVar.includes(eVar)))
+          || (cleanQ.length >= 3 && eVar && (cleanQ.includes(eVar) || eVar.includes(cleanQ)));
+        return varMatch || (nameMatch && !cleanVar);
+      }
+      if (cleanQ.length >= 2 && (eName.includes(cleanQ) || cleanQ.includes(eName))) return true;
+      if (cleanVar.length >= 3 && (eName.includes(cleanVar) || cleanVar.includes(eName))) return true;
+      return false;
+    });
+  };
+
+  // Shopping list helper: quick add item to "Necesito Comprar"
+  const handleQuickAddToShoppingList = (e) => {
+    e.preventDefault();
+    const cleanName = quickBuyName.trim();
+    if (!cleanName) return;
+
+    const existing = safeItemsList.find(
+      it => normalizeString(it.name) === normalizeString(cleanName)
+    );
+
+    if (existing) {
+      if (existing.repurchaseVerdict === 'no') {
+        const proceed = window.confirm(
+          `⚠️ ¡ALTO! "${existing.name}" está marcado como NO VOLVER A COMPRAR${existing.notes ? ` (${existing.notes})` : ''}.\n\n¿Seguro que deseas cambiarlo a "Necesito Comprar"?`
+        );
+        if (!proceed) return;
+      }
+      setHouseholdItems(prev => (Array.isArray(prev) ? prev : []).map(it => {
+        if (it && it.id === existing.id) {
+          return {
+            ...it,
+            repurchaseVerdict: 'need_to_buy',
+            preferredStore: quickBuyStore.trim() || it.preferredStore
+          };
+        }
+        return it;
+      }));
+      showToast('success', '🛒 Agregado a Lista de Súper', `"${existing.name}" ahora está en "Necesito Comprar".`);
+    } else {
+      const doNotBuyHits = findMatchingDoNotBuy(cleanName);
+      if (doNotBuyHits.length > 0) {
+        const hitSummary = doNotBuyHits.map(h => h.variety ? `${h.name} (${h.variety})` : h.name).join(', ');
+        const proceed = window.confirm(
+          `⚠️ ¡CUIDADO! Detectamos coincidencia en tu lista de NO COMPRAR: ${hitSummary}.\n\n¿Seguro que deseas agregar "${cleanName}" a tu lista de compras?`
+        );
+        if (!proceed) return;
+      }
+      const newItem = sanitizeHouseholdItem({
+        id: 'h-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
+        name: cleanName,
+        category: quickBuyCategory || 'Alimentos',
+        stores: [],
+        preferredStore: quickBuyStore.trim() || '',
+        repurchaseVerdict: 'need_to_buy',
+        notes: ''
+      });
+      if (newItem) {
+        setHouseholdItems(prev => [newItem, ...(Array.isArray(prev) ? prev : [])]);
+        showToast('success', '🛒 Producto Agregado al Súper', `"${cleanName}" se añadió a tu lista de compras.`);
+      }
+    }
+
+    setQuickBuyName('');
+    setQuickBuyStore('');
+  };
+
+  // Shopping list helper: quick add directly to "NO COMPRAR"
+  const handleQuickAddToDoNotBuy = (e) => {
+    e.preventDefault();
+    const cleanName = quickDoNotBuyName.trim();
+    const cleanReason = quickDoNotBuyReason.trim();
+    if (!cleanName) return;
+
+    const existing = safeItemsList.find(
+      it => normalizeString(it.name) === normalizeString(cleanName)
+    );
+
+    if (existing) {
+      setHouseholdItems(prev => (Array.isArray(prev) ? prev : []).map(it => {
+        if (it && it.id === existing.id) {
+          return {
+            ...it,
+            repurchaseVerdict: 'no',
+            notes: cleanReason
+              ? (it.notes && !it.notes.includes(cleanReason) ? `${it.notes} • ${cleanReason}` : cleanReason)
+              : it.notes
+          };
+        }
+        return it;
+      }));
+      showToast('warning', '🚫 Marcado como NO Comprar', `"${existing.name}" ahora aparecerá en tus alertas anti-error al hacer el súper.`);
+    } else {
+      const newItem = sanitizeHouseholdItem({
+        id: 'h-dnb-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
+        name: cleanName,
+        category: 'Alimentos',
+        stores: [],
+        preferredStore: '',
+        repurchaseVerdict: 'no',
+        notes: cleanReason || 'Marcado para no volver a comprar por error.'
+      });
+      if (newItem) {
+        setHouseholdItems(prev => [newItem, ...(Array.isArray(prev) ? prev : [])]);
+        showToast('warning', '🚫 Agregado a NO Comprar', `"${cleanName}" quedó registrado para evitar comprarlo de nuevo.`);
+      }
+    }
+
+    setQuickDoNotBuyName('');
+    setQuickDoNotBuyReason('');
+  };
+
+  // Mark checked shopping list items as bought (in stock / 'yes')
+  const handleFinishCheckedShoppingItems = () => {
+    const checkedIds = Object.keys(shoppingCheckedIds).filter(id => shoppingCheckedIds[id]);
+    if (checkedIds.length === 0) return;
+
+    setHouseholdItems(prev => (Array.isArray(prev) ? prev : []).map(it => {
+      if (it && checkedIds.includes(it.id)) {
+        return { ...it, repurchaseVerdict: 'yes' };
+      }
+      return it;
+    }));
+    setShoppingCheckedIds({});
+    showToast('success', '✅ ¡Súper Actualizado!', `${checkedIds.length} ${checkedIds.length === 1 ? 'producto marcado' : 'productos marcados'} como "Ya lo tengo / Comprado".`);
+  };
+
+  // Copy formatted Supermarket List (including 🚫 NO COMPRAR reminder!) to clipboard
+  const handleCopyShoppingList = (itemsToBuy = [], dnbList = []) => {
+    const storeHeading = shoppingStoreFilter !== 'All' ? ` (${shoppingStoreFilter})` : '';
+    const lines = [];
+    lines.push(`🛒 LISTA DE SÚPER${storeHeading}`);
+    lines.push(`📅 ${formatDisplayDate(getLocalDateString())}`);
+    lines.push('');
+
+    const urgentItems = itemsToBuy.filter(i => i.repurchaseVerdict === 'need_to_buy');
+    const lowItems = itemsToBuy.filter(i => i.repurchaseVerdict === 'running_low');
+    const wishItems = itemsToBuy.filter(i => i.repurchaseVerdict === 'maybe');
+
+    const formatBuyLine = (it) => {
+      const cheapest = getCheapestStore(it.stores);
+      const storeHint = it.preferredStore || cheapest?.storeName || '';
+      const favHint = it.favoriteVariety ? ` [${it.favoriteVariety}]` : '';
+      const priceHint = cheapest ? ` (~$${cheapest.priceNum.toFixed(0)} en ${cheapest.storeName})` : (storeHint ? ` (${storeHint})` : '');
+      const checkMark = shoppingCheckedIds[it.id] ? '✅' : '⬜';
+      return `${checkMark} ${it.name}${favHint}${priceHint}`;
+    };
+
+    if (urgentItems.length > 0) {
+      lines.push('🔴 NECESITO COMPRAR:');
+      urgentItems.forEach(it => lines.push(formatBuyLine(it)));
+      lines.push('');
+    }
+    if (lowItems.length > 0) {
+      lines.push('🟠 YA CASI SE ACABA:');
+      lowItems.forEach(it => lines.push(formatBuyLine(it)));
+      lines.push('');
+    }
+    if (wishItems.length > 0) {
+      lines.push('✨ POR PROBAR:');
+      wishItems.forEach(it => lines.push(formatBuyLine(it)));
+      lines.push('');
+    }
+    if (itemsToBuy.length === 0) {
+      lines.push('• (Sin productos pendientes por comprar en este filtro)');
+      lines.push('');
+    }
+
+    if (includeDoNotBuyInCopy && dnbList.length > 0) {
+      lines.push('━━━━━━━━━━━━━━━━━━━━');
+      lines.push('🚫 NO COMPRAR (EVITAR POR ERROR):');
+      dnbList.forEach(entry => {
+        const label = entry.variety ? `${entry.name} — Marca/Var: ${entry.variety}` : entry.name;
+        const why = entry.reason ? ` (${entry.reason})` : '';
+        lines.push(`❌ ${label}${why}`);
+      });
+    }
+
+    const fullText = lines.join('\n').trim();
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(fullText)
+        .then(() => {
+          showToast(
+            'success',
+            '📋 Lista de Súper Copiada',
+            includeDoNotBuyInCopy && dnbList.length > 0
+              ? `Copiada con ${itemsToBuy.length} por comprar y ${dnbList.length} en "🚫 NO COMPRAR".`
+              : `Copiada con ${itemsToBuy.length} productos por comprar.`
+          );
+        })
+        .catch(() => {
+          window.prompt('Copia tu Lista de Súper:', fullText);
+        });
+    } else {
+      window.prompt('Copia tu Lista de Súper:', fullText);
+    }
+  };
 
   const filteredItems = safeItemsList
     .filter(item => {
@@ -1959,7 +2295,7 @@ export default function PriceComparatorModule({
                 <option value="in_stock" className="text-emerald-400 font-bold">🏠 Ya tengo / En uso</option>
                 <option value="buy_later" className="text-cyan-300 font-bold">🔄 Sí volvería a comprar / Más adelante ({buyLaterCount})</option>
                 <option value="wishlist" className="text-purple-300 font-bold">✨ Por probar / En la mira</option>
-                <option value="no_buy" className="text-rose-400 font-bold">✕ No volver a comprar</option>
+                <option value="no_buy" className="text-rose-400 font-bold">✕ No volver a comprar ({noBuyHouseholdCount})</option>
               </optgroup>
               <optgroup label="Categorías de Insumos">
                 {categories.filter(c => c !== 'All').map(cat => (
@@ -1999,6 +2335,22 @@ export default function PriceComparatorModule({
                   <span>Ya casi ({runningLowCount})</span>
                 </button>
               )}
+
+              {noBuyHouseholdCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setCategoryFilter(prev => prev === 'no_buy' ? 'All' : 'no_buy')}
+                  className={`py-2 px-2.5 sm:px-3 rounded-lg text-xs font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer shrink-0 ${
+                    categoryFilter === 'no_buy'
+                      ? 'bg-rose-500 text-white border-rose-400 shadow-lg shadow-rose-500/20'
+                      : 'bg-[#0b0c10] hover:bg-rose-500/10 text-rose-300 border-rose-500/30'
+                  }`}
+                  title="Ver productos marcados como No volver a comprar"
+                >
+                  <Ban className="w-3.5 h-3.5" />
+                  <span>No comprar ({noBuyHouseholdCount})</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -2008,6 +2360,7 @@ export default function PriceComparatorModule({
               if (!isAddingItem) {
                 setIsExploringStores(false);
                 setIsStoreVisitOpen(false);
+                setIsShoppingListOpen(false);
               }
             }}
             className="btn-rose-gold text-xs font-bold py-2.5 px-5 rounded-lg flex items-center gap-2 cursor-pointer transition-all self-stretch lg:self-auto justify-center shrink-0"
@@ -2023,9 +2376,45 @@ export default function PriceComparatorModule({
             (sum, it) => sum + (Array.isArray(it.pendingStores) ? it.pendingStores.length : 0),
             0
           );
+          const totalSuperBuyCount = needToBuyCount + runningLowCount;
           return (
             <div className="pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
+                {/* 0. Button: Lista de Súper (con sección integrada de 🚫 Productos a NO Comprar) */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextOpen = !isShoppingListOpen;
+                    setIsShoppingListOpen(nextOpen);
+                    if (nextOpen) {
+                      setIsExploringStores(false);
+                      setIsStoreVisitOpen(false);
+                      setIsReceiptScannerOpen(false);
+                      setIsAddingItem(false);
+                    }
+                  }}
+                  className={`py-2 px-3.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-2 cursor-pointer shadow-sm ${
+                    isShoppingListOpen
+                      ? 'bg-[#e0a96d] text-[#0b0c10] border-[#e0a96d] shadow-lg shadow-[#e0a96d]/25'
+                      : 'bg-gradient-to-r from-amber-500/15 to-rose-500/15 hover:from-amber-500/25 hover:to-rose-500/25 text-[#f5d4af] border-[#e0a96d]/45'
+                  }`}
+                >
+                  <ClipboardList className="w-4 h-4" />
+                  <span>🛒 Lista de Súper</span>
+                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
+                    isShoppingListOpen ? 'bg-[#0b0c10] text-[#e0a96d]' : 'bg-amber-500/20 text-amber-300 border border-amber-500/35'
+                  }`}>
+                    {totalSuperBuyCount} comprar
+                  </span>
+                  {doNotBuyEntries.length > 0 && (
+                    <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
+                      isShoppingListOpen ? 'bg-rose-950 text-rose-200' : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                    }`}>
+                      🚫 {doNotBuyEntries.length} evitar
+                    </span>
+                  )}
+                </button>
+
                 {/* 1. Button: Buscar sugerencias o tiendas donde vendan un producto o equivalente */}
                 <button
                   type="button"
@@ -2033,6 +2422,7 @@ export default function PriceComparatorModule({
                     if (isExploringStores) {
                       setIsExploringStores(false);
                     } else {
+                      setIsShoppingListOpen(false);
                       handleOpenStoreExplorer(null);
                     }
                   }}
@@ -2054,6 +2444,7 @@ export default function PriceComparatorModule({
                     if (!isStoreVisitOpen) {
                       setIsExploringStores(false);
                       setIsAddingItem(false);
+                      setIsShoppingListOpen(false);
                     }
                   }}
                   className={`py-2 px-3.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-2 cursor-pointer ${
@@ -2100,6 +2491,7 @@ export default function PriceComparatorModule({
                       setIsReceiptScannerOpen(true);
                       setIsExploringStores(false);
                       setIsStoreVisitOpen(false);
+                      setIsShoppingListOpen(false);
                       setIsAddingItem(false);
                     }
                   }}
@@ -2184,6 +2576,460 @@ export default function PriceComparatorModule({
           );
         })()}
       </div>
+
+      {/* ===================================================================== */}
+      {/* PANEL SÚPER: LISTA DE SÚPER + PRODUCTOS A NO COMPRAR (ANTI-ERROR)     */}
+      {/* ("Al hacer mi lista de súper incluir los productos a NO comprar para  */}
+      {/*  evitar comprarlos de nuevo por olvido")                              */}
+      {/* ===================================================================== */}
+      {isShoppingListOpen && (() => {
+        const allAvailableStores = Array.from(new Set([
+          ...storesPreset,
+          ...safeItemsList.flatMap(it => [
+            it.preferredStore,
+            ...(it.stores || []).map(s => s.storeName)
+          ]).filter(Boolean)
+        ]));
+
+        const shoppingItemsToBuy = safeItemsList
+          .filter(it => {
+            if (!it) return false;
+            const isNeed = it.repurchaseVerdict === 'need_to_buy';
+            const isLow = includeRunningLowInList && it.repurchaseVerdict === 'running_low';
+            const isWish = includeWishlistInList && it.repurchaseVerdict === 'maybe';
+            if (!isNeed && !isLow && !isWish) return false;
+
+            if (shoppingStoreFilter !== 'All') {
+              const normTarget = shoppingStoreFilter.toLowerCase().trim();
+              const matchesPref = (it.preferredStore || '').toLowerCase().trim() === normTarget;
+              const matchesStore = (it.stores || []).some(s => (s.storeName || '').toLowerCase().trim() === normTarget);
+              const matchesPending = (it.pendingStores || []).some(ps => (ps.storeName || '').toLowerCase().trim() === normTarget);
+              const hasNoStoreYet = !it.preferredStore && (it.stores || []).length === 0;
+              return matchesPref || matchesStore || matchesPending || hasNoStoreYet;
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            const rank = { need_to_buy: 0, running_low: 1, maybe: 2 };
+            return (rank[a.repurchaseVerdict] ?? 9) - (rank[b.repurchaseVerdict] ?? 9);
+          });
+
+        const filteredDoNotBuy = doNotBuyEntries.filter(entry => {
+          if (doNotBuySearch.trim()) {
+            const q = normalizeString(doNotBuySearch);
+            const hay = normalizeString(`${entry.name} ${entry.variety} ${entry.reason} ${entry.category} ${entry.sourceLabel} ${(entry.stores || []).join(' ')}`);
+            if (!hay.includes(q)) return false;
+          }
+          if (shoppingStoreFilter !== 'All') {
+            // Always show global do-not-buy items without a specific store, or those matching the selected store (so user never forgets!)
+            return true;
+          }
+          return true;
+        });
+
+        // Sort store-relevant do-not-buy entries first if a store filter is selected
+        const sortedDoNotBuy = [...filteredDoNotBuy].sort((a, b) => {
+          if (shoppingStoreFilter === 'All') return 0;
+          const normTarget = shoppingStoreFilter.toLowerCase().trim();
+          const aHere = (a.stores || []).some(s => s.toLowerCase().trim() === normTarget) ? 1 : 0;
+          const bHere = (b.stores || []).some(s => s.toLowerCase().trim() === normTarget) ? 1 : 0;
+          return bHere - aHere;
+        });
+
+        const quickBuyWarnings = findMatchingDoNotBuy(quickBuyName);
+        const checkedCount = Object.keys(shoppingCheckedIds).filter(id => shoppingCheckedIds[id]).length;
+
+        return (
+          <div className="bg-[#171a24] border border-[#e0a96d]/35 p-5 sm:p-6 rounded-2xl space-y-5 animate-fade-in shadow-2xl">
+            {/* Header */}
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800 pb-3.5">
+              <div className="flex items-start sm:items-center gap-2.5">
+                <div className="p-2.5 rounded-xl bg-gradient-to-tr from-[#e0a96d]/20 to-rose-500/20 text-[#e0a96d] border border-[#e0a96d]/35 shrink-0">
+                  <ClipboardList className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base sm:text-lg font-bold text-slate-100 font-outfit flex items-center gap-2 flex-wrap">
+                    <span>🛒 Mi Lista de Súper + Recordatorio de 🚫 NO Comprar</span>
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Tu lista lista para ir al súper, mostrando siempre tus productos y marcas marcadas como <strong>No Comprar</strong> para que no los vuelvas a echar al carrito por error.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap self-end md:self-center">
+                <button
+                  type="button"
+                  onClick={() => handleCopyShoppingList(shoppingItemsToBuy, sortedDoNotBuy)}
+                  className="btn-rose-gold py-2 px-3.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-md"
+                  title="Copiar lista lista para WhatsApp o Notas incluyendo los productos a NO comprar"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copiar Lista {includeDoNotBuyInCopy && sortedDoNotBuy.length > 0 ? '(+ 🚫 No Comprar)' : ''}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsShoppingListOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 cursor-pointer"
+                  title="Cerrar Lista de Súper"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Filter & Copy Options Toolbar */}
+            <div className="p-3 rounded-xl bg-[#0b0c10] border border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Store className="w-3.5 h-3.5 text-[#e0a96d]" />
+                  <select
+                    value={shoppingStoreFilter}
+                    onChange={(e) => setShoppingStoreFilter(e.target.value)}
+                    className="bg-[#171a24] border border-slate-700 rounded-lg py-1.5 px-2.5 text-xs font-semibold text-slate-200 focus:outline-none focus:border-[#e0a96d] cursor-pointer"
+                  >
+                    <option value="All">Todas las tiendas</option>
+                    {allAvailableStores.map(st => (
+                      <option key={st} value={st}>{st}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#171a24] border border-slate-800 text-[11px] font-semibold text-orange-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeRunningLowInList}
+                    onChange={(e) => setIncludeRunningLowInList(e.target.checked)}
+                    className="accent-orange-400 cursor-pointer"
+                  />
+                  <span>⚠️ Incluir &quot;Ya casi se acaba&quot; ({runningLowCount})</span>
+                </label>
+
+                <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#171a24] border border-slate-800 text-[11px] font-semibold text-purple-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeWishlistInList}
+                    onChange={(e) => setIncludeWishlistInList(e.target.checked)}
+                    className="accent-purple-400 cursor-pointer"
+                  />
+                  <span>✨ Incluir &quot;Por probar&quot;</span>
+                </label>
+              </div>
+
+              <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-rose-950/35 border border-rose-500/35 text-[11px] font-bold text-rose-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeDoNotBuyInCopy}
+                  onChange={(e) => setIncludeDoNotBuyInCopy(e.target.checked)}
+                  className="accent-rose-500 cursor-pointer"
+                />
+                <span>🚫 Incluir &quot;NO COMPRAR&quot; al copiar lista</span>
+              </label>
+            </div>
+
+            {/* Two-Column Interactive Layout: Left = Qué SÍ Comprar | Right = 🚫 NO Comprar (Anti-Error) */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              {/* COLUMN 1: QUÉ SÍ COMPRAR */}
+              <div className="lg:col-span-7 bg-[#0b0c10] border border-amber-500/25 rounded-2xl p-4 space-y-3.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap border-b border-slate-800 pb-2.5">
+                  <h4 className="text-sm font-extrabold text-amber-300 font-outfit flex items-center gap-2">
+                    <ShoppingCart className="w-4 h-4 text-amber-400" />
+                    <span>🛒 Qué SÍ Comprar ({shoppingItemsToBuy.length})</span>
+                  </h4>
+                  {checkedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleFinishCheckedShoppingItems}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Marcar {checkedCount} como Comprado(s)</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Quick Add to Shopping List + Real-time Anti-Error Warning */}
+                <form onSubmit={handleQuickAddToShoppingList} className="space-y-2">
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={quickBuyName}
+                      onChange={(e) => setQuickBuyName(e.target.value)}
+                      placeholder="+ Agregar producto a tu lista de súper..."
+                      className="flex-1 bg-[#171a24] border border-slate-700 focus:border-amber-400 rounded-lg py-1.5 px-3 text-xs text-slate-100 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      list="stores-preset-list"
+                      value={quickBuyStore}
+                      onChange={(e) => setQuickBuyStore(e.target.value)}
+                      placeholder="Tienda (opcional)"
+                      className="sm:w-32 bg-[#171a24] border border-slate-700 focus:border-amber-400 rounded-lg py-1.5 px-2.5 text-xs text-slate-100 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-xs font-bold cursor-pointer shrink-0"
+                    >
+                      + Agregar
+                    </button>
+                  </div>
+
+                  {/* LIVE ANTI-ERROR ALERT while typing! */}
+                  {quickBuyWarnings.length > 0 && (
+                    <div className="p-2.5 rounded-xl bg-rose-950/60 border border-rose-500/60 text-rose-100 space-y-1 animate-fade-in">
+                      <div className="flex items-center gap-1.5 text-xs font-extrabold text-rose-300">
+                        <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
+                        <span>🚨 ¡ALTO! Coincidencia con tu lista de NO COMPRAR:</span>
+                      </div>
+                      <ul className="space-y-0.5 text-[11px] pl-5 list-disc text-rose-200">
+                        {quickBuyWarnings.slice(0, 3).map(w => (
+                          <li key={w.id}>
+                            <strong>{w.variety ? `${w.name} (${w.variety})` : w.name}</strong>
+                            {w.reason ? ` — ${w.reason}` : ''}
+                            <span className="text-[10px] text-rose-300/80 ml-1">[{w.sourceLabel}]</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </form>
+
+                {/* Items to Buy List */}
+                {shoppingItemsToBuy.length === 0 ? (
+                  <div className="p-6 text-center rounded-xl bg-[#171a24]/60 border border-slate-800 space-y-1.5">
+                    <CheckCircle2 className="w-7 h-7 text-emerald-400 mx-auto" />
+                    <p className="text-xs font-bold text-slate-200">No tienes productos pendientes por comprar en este filtro.</p>
+                    <p className="text-[11px] text-slate-400">
+                      Agrega uno arriba o marca cualquier insumo del comparador como &quot;🛒 Necesito Comprar&quot;.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-[430px] overflow-y-auto pr-1">
+                    {shoppingItemsToBuy.map(item => {
+                      const isChecked = Boolean(shoppingCheckedIds[item.id]);
+                      const cheapest = getCheapestStore(item.stores);
+                      const dislikedVars = Object.entries(item.varietyOpinions || {})
+                        .filter(([, op]) => op && op.rating === 'disliked')
+                        .map(([vName]) => vName);
+
+                      return (
+                        <div
+                          key={item.id}
+                          className={`p-3 rounded-xl border transition-all flex items-start justify-between gap-2.5 ${
+                            isChecked
+                              ? 'bg-emerald-950/20 border-emerald-500/35 opacity-75'
+                              : 'bg-[#171a24] border-slate-800 hover:border-amber-500/35'
+                          }`}
+                        >
+                          <label className="flex items-start gap-2.5 flex-1 min-w-0 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => setShoppingCheckedIds(prev => ({ ...prev, [item.id]: !prev[item.id] }))}
+                              className="mt-1 accent-emerald-400 w-4 h-4 cursor-pointer shrink-0"
+                            />
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className={`text-xs font-bold ${isChecked ? 'line-through text-slate-400' : 'text-slate-100'}`}>
+                                  {item.name}
+                                </span>
+                                {item.repurchaseVerdict === 'need_to_buy' && (
+                                  <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35">
+                                    🛒 Urgente
+                                  </span>
+                                )}
+                                {item.repurchaseVerdict === 'running_low' && (
+                                  <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-orange-500/20 text-orange-300 border border-orange-500/35">
+                                    ⚠️ Ya casi
+                                  </span>
+                                )}
+                                {item.repurchaseVerdict === 'maybe' && (
+                                  <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-purple-500/20 text-purple-300 border border-purple-500/35">
+                                    ✨ Por probar
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] text-slate-400">
+                                {item.favoriteVariety && (
+                                  <span className="text-amber-300 font-semibold">⭐ Favorita: {item.favoriteVariety}</span>
+                                )}
+                                {cheapest ? (
+                                  <span className="text-emerald-300 font-semibold">
+                                    🏪 Mejor: {cheapest.storeName} (${cheapest.priceNum.toFixed(2)})
+                                  </span>
+                                ) : item.preferredStore ? (
+                                  <span className="text-slate-300">🏪 {item.preferredStore}</span>
+                                ) : null}
+                              </div>
+
+                              {/* Inline warning if THIS product has specific brands/varieties marked as disliked */}
+                              {dislikedVars.length > 0 && (
+                                <div className="text-[10px] font-bold text-rose-300 bg-rose-950/40 border border-rose-500/35 rounded-md px-2 py-0.5 inline-flex items-center gap-1">
+                                  <Ban className="w-3 h-3 text-rose-400 shrink-0" />
+                                  <span>NO agarrar marca/variedad: {dislikedVars.join(', ')}</span>
+                                </div>
+                              )}
+                            </div>
+                          </label>
+
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateVerdict(item.id, 'no')}
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer shrink-0 transition-colors"
+                            title="Mover a 🚫 No volver a comprar"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* COLUMN 2: 🚫 NO COMPRAR (RECORDATORIO ANTI-ERROR EN EL SÚPER) */}
+              <div className="lg:col-span-5 bg-rose-950/20 border-2 border-rose-500/40 rounded-2xl p-4 space-y-3.5">
+                <div className="flex items-start justify-between gap-2 border-b border-rose-500/25 pb-2.5">
+                  <div>
+                    <h4 className="text-sm font-extrabold text-rose-300 font-outfit flex items-center gap-1.5">
+                      <Ban className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span>🚫 NO COMPRAR ({sortedDoNotBuy.length})</span>
+                    </h4>
+                    <p className="text-[10px] text-rose-200/80 mt-0.5">
+                      Revisa esta lista antes de pagar para no volver a comprar productos o marcas que ya descartaste.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Quick Search inside Do-Not-Buy list */}
+                {doNotBuyEntries.length > 3 && (
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-rose-300/70 absolute left-2.5 top-2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={doNotBuySearch}
+                      onChange={(e) => setDoNotBuySearch(e.target.value)}
+                      placeholder="Verificar si un producto está en NO COMPRAR..."
+                      className="w-full bg-[#0b0c10] border border-rose-500/30 focus:border-rose-400 rounded-lg py-1.5 pl-8 pr-7 text-xs text-slate-100 focus:outline-none"
+                    />
+                    {doNotBuySearch && (
+                      <button
+                        type="button"
+                        onClick={() => setDoNotBuySearch('')}
+                        className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Quick Add directly to NO COMPRAR */}
+                <form onSubmit={handleQuickAddToDoNotBuy} className="bg-[#0b0c10]/80 border border-rose-500/25 rounded-xl p-2.5 space-y-2">
+                  <span className="text-[10px] font-bold text-rose-300 uppercase tracking-wider block">
+                    + Anotar producto que NO debes volver a comprar:
+                  </span>
+                  <div className="flex flex-col sm:flex-row gap-1.5">
+                    <input
+                      type="text"
+                      value={quickDoNotBuyName}
+                      onChange={(e) => setQuickDoNotBuyName(e.target.value)}
+                      placeholder="Nombre o marca (ej. Yogurt X...)"
+                      className="flex-1 bg-[#171a24] border border-rose-500/25 focus:border-rose-400 rounded-lg py-1.5 px-2.5 text-xs text-slate-100 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="px-3 py-1.5 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 text-rose-200 border border-rose-500/45 text-xs font-bold cursor-pointer shrink-0"
+                    >
+                      🚫 Bloquear
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={quickDoNotBuyReason}
+                    onChange={(e) => setQuickDoNotBuyReason(e.target.value)}
+                    placeholder="Motivo (opcional: ej. Me dio alergia, muy dulce, mala calidad...)"
+                    className="w-full bg-[#171a24] border border-slate-800 focus:border-rose-400 rounded-lg py-1.5 px-2.5 text-[11px] text-slate-200 focus:outline-none"
+                  />
+                </form>
+
+                {/* Do-Not-Buy Cards */}
+                {sortedDoNotBuy.length === 0 ? (
+                  <div className="p-5 text-center rounded-xl bg-[#0b0c10]/60 border border-rose-500/20 space-y-1">
+                    <p className="text-xs font-semibold text-rose-200">
+                      {doNotBuySearch ? 'Sin coincidencias en tu lista de NO COMPRAR.' : 'Aún no tienes productos marcados como "No comprar".'}
+                    </p>
+                    <p className="text-[10px] text-slate-400">
+                      Cualquier producto que marques como &quot;✕ No volver a comprar&quot; (en Alacena, Rutina Diaria o Mascota) aparecerá aquí automáticamente.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+                    {sortedDoNotBuy.map(entry => {
+                      const matchesCurrentStore = shoppingStoreFilter !== 'All' &&
+                        (entry.stores || []).some(s => s.toLowerCase().trim() === shoppingStoreFilter.toLowerCase().trim());
+
+                      return (
+                        <div
+                          key={entry.id}
+                          className={`p-3 rounded-xl border space-y-1.5 transition-all ${
+                            matchesCurrentStore
+                              ? 'bg-rose-950/55 border-rose-400/70 shadow-md'
+                              : 'bg-[#0b0c10]/90 border-rose-500/30'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-xs font-extrabold text-rose-200 line-through decoration-rose-400/80">
+                                  🚫 {entry.variety ? `${entry.name} — ${entry.variety}` : entry.name}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                                <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35">
+                                  {entry.sourceLabel}
+                                </span>
+                                {entry.stores && entry.stores.length > 0 && (
+                                  <span className="text-[9px] font-semibold px-1.5 py-0.2 rounded bg-slate-800 text-slate-300">
+                                    🏪 {entry.stores.join(', ')}
+                                  </span>
+                                )}
+                                {matchesCurrentStore && (
+                                  <span className="text-[9px] font-extrabold px-1.5 py-0.2 rounded bg-rose-500 text-white">
+                                    ⚠️ Lo venden en {shoppingStoreFilter}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {entry.sourceType === 'household' && entry.householdItemId && (
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateVerdict(entry.householdItemId, 'maybe')}
+                                className="px-2 py-1 rounded-md bg-[#171a24] hover:bg-slate-800 border border-slate-700 text-[10px] font-semibold text-slate-300 cursor-pointer shrink-0"
+                                title="Quitar de NO comprar y mover a Por probar"
+                              >
+                                Quitar
+                              </button>
+                            )}
+                          </div>
+
+                          {entry.reason && (
+                            <p className="text-[11px] text-rose-100/85 bg-rose-950/40 px-2.5 py-1.5 rounded-lg border border-rose-500/20 leading-relaxed">
+                              💬 {entry.reason}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ===================================================================== */}
       {/* PANEL 0: ESCÁNER DE TICKET DE COMPRA CON IA                           */}
@@ -3296,6 +4142,9 @@ export default function PriceComparatorModule({
           if (storeVisitFilter === 'to_buy') {
             return isUrgentToBuy;
           }
+          if (storeVisitFilter === 'no_buy') {
+            return it.repurchaseVerdict === 'no';
+          }
           return true; // 'all'
         }).sort((a, b) => {
           // Sort explicit pending first, then need_to_buy / running_low, then missing price in store
@@ -3433,6 +4282,17 @@ export default function PriceComparatorModule({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setStoreVisitFilter('no_buy')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                      storeVisitFilter === 'no_buy'
+                        ? 'bg-rose-500 text-white'
+                        : 'bg-[#171a24] text-rose-300 hover:bg-rose-500/15 border border-rose-500/35'
+                    }`}
+                  >
+                    🚫 No Comprar ({noBuyHouseholdCount})
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setStoreVisitFilter('all')}
                     className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                       storeVisitFilter === 'all'
@@ -3504,6 +4364,57 @@ export default function PriceComparatorModule({
               </div>
             </div>
 
+            {/* Compact Anti-Error Reminder inside Store Visit Mode */}
+            {doNotBuyEntries.length > 0 && storeVisitFilter !== 'no_buy' && (
+              <div className="p-3.5 rounded-xl bg-rose-950/25 border border-rose-500/40 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setShowStoreVisitDoNotBuyBanner(prev => !prev)}
+                    className="text-xs font-extrabold text-rose-300 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Ban className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>🚫 Recordatorio para {cleanSelectedStore}: {doNotBuyEntries.length} {doNotBuyEntries.length === 1 ? 'producto/marca' : 'productos/marcas'} que NO debes comprar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowStoreVisitDoNotBuyBanner(prev => !prev)}
+                    className="text-[10px] font-bold text-rose-300 hover:text-rose-100 cursor-pointer"
+                  >
+                    {showStoreVisitDoNotBuyBanner ? 'Ocultar ▲' : 'Ver lista ▼'}
+                  </button>
+                </div>
+                {showStoreVisitDoNotBuyBanner && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {doNotBuyEntries.map(entry => {
+                      const soldHere = (entry.stores || []).some(s => s.toLowerCase().trim() === normSelectedStore);
+                      return (
+                        <span
+                          key={entry.id}
+                          title={entry.reason || entry.sourceLabel}
+                          className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border inline-flex items-center gap-1 ${
+                            soldHere
+                              ? 'bg-rose-500/25 border-rose-400/70 text-rose-100'
+                              : 'bg-[#0b0c10] border-rose-500/30 text-rose-200'
+                          }`}
+                        >
+                          <span>🚫</span>
+                          <span className="line-through decoration-rose-400/80">
+                            {entry.variety ? `${entry.name} (${entry.variety})` : entry.name}
+                          </span>
+                          {entry.reason && (
+                            <span className="text-[10px] font-normal text-rose-300/80 truncate max-w-[160px]">
+                              • {entry.reason}
+                            </span>
+                          )}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Step 3: Products Checklist for the Selected Store */}
             {storeChecklistItems.length === 0 ? (
               <div className="p-8 text-center bg-[#0b0c10] rounded-xl border border-slate-800 space-y-2">
@@ -3533,7 +4444,9 @@ export default function PriceComparatorModule({
                     <div
                       key={item.id}
                       className={`p-4 rounded-xl border flex flex-col justify-between gap-3 transition-all ${
-                        pendingEntry
+                        item.repurchaseVerdict === 'no'
+                          ? 'bg-rose-950/25 border-rose-500/50 shadow-md'
+                          : pendingEntry
                           ? 'bg-[#0b0c10] border-amber-500/40 shadow-md'
                           : 'bg-[#0b0c10]/80 border-slate-800 hover:border-slate-700'
                       }`}
@@ -3570,11 +4483,24 @@ export default function PriceComparatorModule({
                                   🔄 Sí volvería a comprar (Más adelante / Temporada)
                                 </span>
                               )}
+                              {item.repurchaseVerdict === 'no' && (
+                                <span className="text-[10px] font-extrabold px-2 py-0.5 rounded bg-rose-500/25 text-rose-200 border border-rose-500/50">
+                                  🚫 NO VOLVER A COMPRAR
+                                </span>
+                              )}
                             </div>
 
-                            <h4 className="text-base font-bold text-slate-100 font-outfit mt-1">
+                            <h4 className={`text-base font-bold font-outfit mt-1 ${
+                              item.repurchaseVerdict === 'no' ? 'text-rose-200 line-through decoration-rose-400/80' : 'text-slate-100'
+                            }`}>
                               {item.name}
                             </h4>
+
+                            {item.repurchaseVerdict === 'no' && item.notes && (
+                              <p className="text-[11px] text-rose-200/90 bg-rose-950/40 border border-rose-500/30 rounded-lg px-2.5 py-1.5 mt-1">
+                                💬 Motivo: {item.notes}
+                              </p>
+                            )}
 
                             {item.favoriteVariety && (
                               <div className="text-[11px] text-amber-300 flex items-center gap-1 mt-0.5">
@@ -4101,6 +5027,73 @@ export default function PriceComparatorModule({
             </button>
           </div>
         </form>
+      )}
+
+      {/* Inline Anti-Error Reminder whenever user filters by Shopping List ("Por Comprar" / "Ya casi") */}
+      {['need_to_buy', 'running_low', 'to_buy_all'].includes(categoryFilter) && doNotBuyEntries.length > 0 && (
+        <div className="bg-rose-950/25 border border-rose-500/40 rounded-2xl p-4 space-y-2.5 animate-fade-in shadow-lg">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 rounded-lg bg-rose-500/20 text-rose-300 border border-rose-500/35">
+                <Ban className="w-4 h-4" />
+              </div>
+              <div>
+                <h4 className="text-xs sm:text-sm font-extrabold text-rose-200 font-outfit">
+                  🚫 Recordatorio al hacer tu súper: {doNotBuyEntries.length} {doNotBuyEntries.length === 1 ? 'producto marcado' : 'productos/marcas marcados'} como NO COMPRAR
+                </h4>
+                <p className="text-[11px] text-rose-200/75">
+                  Incluido automáticamente junto a tu lista de compras para evitar volver a comprarlos por olvido.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsShoppingListOpen(true);
+                  setIsExploringStores(false);
+                  setIsStoreVisitOpen(false);
+                  setIsReceiptScannerOpen(false);
+                  setIsAddingItem(false);
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-[#0b0c10] hover:bg-[#e0a96d]/15 text-[#e0a96d] border border-[#e0a96d]/35 text-[11px] font-bold cursor-pointer transition-colors"
+              >
+                🛒 Abrir Lista Completa y Copiar
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowInlineDoNotBuyBanner(prev => !prev)}
+                className="text-[11px] font-bold text-rose-300 hover:text-rose-100 cursor-pointer px-2 py-1"
+              >
+                {showInlineDoNotBuyBanner ? 'Ocultar ▲' : 'Mostrar ▼'}
+              </button>
+            </div>
+          </div>
+
+          {showInlineDoNotBuyBanner && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
+              {doNotBuyEntries.map(entry => (
+                <div
+                  key={entry.id}
+                  className="bg-[#0b0c10]/90 border border-rose-500/30 rounded-xl p-2.5 flex items-start justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <span className="text-xs font-bold text-rose-200 line-through decoration-rose-400/80 block truncate">
+                      🚫 {entry.variety ? `${entry.name} (${entry.variety})` : entry.name}
+                    </span>
+                    <span className="text-[10px] text-rose-300/75 block truncate">
+                      {entry.reason || entry.sourceLabel}
+                    </span>
+                  </div>
+                  <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 shrink-0">
+                    {entry.sourceLabel}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       )}
 
       {/* Grid of items */}
@@ -5498,6 +6491,32 @@ export default function PriceComparatorModule({
                         </div>
                       )}
                     </div>
+
+                    {/* ANTI-ERROR ALERT IF PRODUCT OR VARIETY IS MARKED AS DO-NOT-BUY */}
+                    {(() => {
+                      const dnbMatches = findMatchingDoNotBuy(
+                        inStoreChecker.productName || inStoreChecker.targetItem?.name || '',
+                        inStoreChecker.variety || ''
+                      );
+                      if (dnbMatches.length === 0) return null;
+                      return (
+                        <div className="p-4 rounded-xl bg-rose-950/65 border-2 border-rose-500/80 text-rose-100 space-y-1.5 shadow-lg animate-fade-in">
+                          <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wide text-rose-300">
+                            <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0" />
+                            <span>🚨 ¡ALTO! ESTE PRODUCTO ESTÁ EN TU LISTA DE &quot;NO COMPRAR&quot;</span>
+                          </div>
+                          <ul className="space-y-1 text-xs pl-6 list-disc text-rose-100">
+                            {dnbMatches.map(m => (
+                              <li key={m.id}>
+                                <strong>{m.variety ? `${m.name} (${m.variety})` : m.name}</strong>
+                                {m.reason ? ` — Motivo guardado: ${m.reason}` : ''}
+                                <span className="text-[10px] text-rose-300 ml-1">[{m.sourceLabel}]</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      );
+                    })()}
 
                     {/* REAL-TIME DECISION VERDICT BANNER */}
                     {liveAnalysis.decisionVerdict && (

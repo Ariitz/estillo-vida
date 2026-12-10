@@ -1666,6 +1666,8 @@ export default function App() {
               <PriceComparatorModule
                 householdItems={householdItems}
                 setHouseholdItems={setHouseholdItems}
+                schedule={schedule}
+                petData={petData}
                 showToast={showToast}
                 geminiApiKey={geminiApiKey}
               />
