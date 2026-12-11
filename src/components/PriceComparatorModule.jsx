@@ -340,6 +340,14 @@ export default function PriceComparatorModule({
   const [showInlineDoNotBuyBanner, setShowInlineDoNotBuyBanner] = useState(true);
   const [showStoreVisitDoNotBuyBanner, setShowStoreVisitDoNotBuyBanner] = useState(true);
 
+  // 6. Quick Short List: Registered products missing a price in a selected store ("Lista muy sencilla y corta")
+  const [isMissingInStoreOpen, setIsMissingInStoreOpen] = useState(false);
+  const [missingStoreSelected, setMissingStoreSelected] = useState('Costco');
+  const [missingStoreCategory, setMissingStoreCategory] = useState('All');
+  const [missingStoreSearch, setMissingStoreSearch] = useState('');
+  const [missingHideDoNotBuy, setMissingHideDoNotBuy] = useState(true);
+  const [missingCheckedIds, setMissingCheckedIds] = useState({});
+
   // Handle Photo Upload with Multimodal AI Vision
   const handlePhotoUpload = async (e) => {
     const file = e.target.files?.[0];
@@ -2361,6 +2369,7 @@ export default function PriceComparatorModule({
                 setIsExploringStores(false);
                 setIsStoreVisitOpen(false);
                 setIsShoppingListOpen(false);
+                setIsMissingInStoreOpen(false);
               }
             }}
             className="btn-rose-gold text-xs font-bold py-2.5 px-5 rounded-lg flex items-center gap-2 cursor-pointer transition-all self-stretch lg:self-auto justify-center shrink-0"
@@ -2390,6 +2399,7 @@ export default function PriceComparatorModule({
                       setIsExploringStores(false);
                       setIsStoreVisitOpen(false);
                       setIsReceiptScannerOpen(false);
+                      setIsMissingInStoreOpen(false);
                       setIsAddingItem(false);
                     }
                   }}
@@ -2415,6 +2425,32 @@ export default function PriceComparatorModule({
                   )}
                 </button>
 
+                {/* 0.5. Button: Lista muy sencilla y corta de productos registrados que NO tienen precio en una tienda */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextOpen = !isMissingInStoreOpen;
+                    setIsMissingInStoreOpen(nextOpen);
+                    if (nextOpen) {
+                      setIsShoppingListOpen(false);
+                      setIsExploringStores(false);
+                      setIsStoreVisitOpen(false);
+                      setIsReceiptScannerOpen(false);
+                      setIsMissingInStoreOpen(false);
+                      setIsAddingItem(false);
+                    }
+                  }}
+                  className={`py-2 px-3.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-2 cursor-pointer shadow-sm ${
+                    isMissingInStoreOpen
+                      ? 'bg-indigo-500 text-white border-indigo-400 shadow-lg shadow-indigo-500/25'
+                      : 'bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border-indigo-500/40'
+                  }`}
+                  title="Lista sencilla y corta: elige una tienda y ve qué productos ya registrados te faltan por cotizar ahí"
+                >
+                  <Search className="w-4 h-4" />
+                  <span>🔍 Sin Precio en Tienda (Lista Corta)</span>
+                </button>
+
                 {/* 1. Button: Buscar sugerencias o tiendas donde vendan un producto o equivalente */}
                 <button
                   type="button"
@@ -2423,6 +2459,7 @@ export default function PriceComparatorModule({
                       setIsExploringStores(false);
                     } else {
                       setIsShoppingListOpen(false);
+                      setIsMissingInStoreOpen(false);
                       handleOpenStoreExplorer(null);
                     }
                   }}
@@ -2445,6 +2482,7 @@ export default function PriceComparatorModule({
                       setIsExploringStores(false);
                       setIsAddingItem(false);
                       setIsShoppingListOpen(false);
+                      setIsMissingInStoreOpen(false);
                     }
                   }}
                   className={`py-2 px-3.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-2 cursor-pointer ${
@@ -2492,6 +2530,7 @@ export default function PriceComparatorModule({
                       setIsExploringStores(false);
                       setIsStoreVisitOpen(false);
                       setIsShoppingListOpen(false);
+                      setIsMissingInStoreOpen(false);
                       setIsAddingItem(false);
                     }
                   }}
@@ -3027,6 +3066,286 @@ export default function PriceComparatorModule({
                 )}
               </div>
             </div>
+          </div>
+        );
+      })()}
+
+      {/* ===================================================================== */}
+      {/* PANEL LISTA CORTA: PRODUCTOS REGISTRADOS SIN PRECIO EN UNA TIENDA     */}
+      {/* ("Lista muy sencilla y corta para que si selecciono una tienda me     */}
+      {/*  diga qué productos tengo registrados pero no de esa tienda, para     */}
+      {/*  verificar si lo encuentro y checar precios")                         */}
+      {/* ===================================================================== */}
+      {isMissingInStoreOpen && (() => {
+        const allStoresList = Array.from(new Set([
+          ...storesPreset,
+          ...safeItemsList.flatMap(it => [
+            ...(it.stores || []).map(s => s.storeName),
+            ...(it.pendingStores || []).map(ps => ps.storeName)
+          ]).filter(Boolean)
+        ]));
+
+        const cleanStore = String(missingStoreSelected || 'Costco').trim() || 'Costco';
+        const normStore = cleanStore.toLowerCase();
+
+        const countMissingForStore = (stName) => {
+          const norm = String(stName || '').toLowerCase().trim();
+          return safeItemsList.filter(it => {
+            if (!it) return false;
+            if (missingHideDoNotBuy && it.repurchaseVerdict === 'no') return false;
+            const hasHere = (it.stores || []).some(s => (s.storeName || '').toLowerCase().trim() === norm);
+            return !hasHere;
+          }).length;
+        };
+
+        const missingItems = safeItemsList
+          .filter(it => {
+            if (!it) return false;
+            if (missingHideDoNotBuy && it.repurchaseVerdict === 'no') return false;
+            const hasHere = (it.stores || []).some(
+              s => (s.storeName || '').toLowerCase().trim() === normStore
+            );
+            if (hasHere) return false;
+
+            if (missingStoreCategory !== 'All' && it.category !== missingStoreCategory) {
+              return false;
+            }
+            if (missingStoreSearch.trim()) {
+              const matched = matchesFlexibleSearch(missingStoreSearch, [
+                it.name,
+                it.category,
+                it.favoriteVariety,
+                ...(it.subproducts || [])
+              ]);
+              if (!matched) return false;
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            // Prioritize urgent to buy first, then alphabetical for fast scanning in the aisle
+            const aUrgent = (a.repurchaseVerdict === 'need_to_buy' || a.repurchaseVerdict === 'running_low') ? 0 : 1;
+            const bUrgent = (b.repurchaseVerdict === 'need_to_buy' || b.repurchaseVerdict === 'running_low') ? 0 : 1;
+            if (aUrgent !== bUrgent) return aUrgent - bUrgent;
+            return String(a.name || '').localeCompare(String(b.name || ''), 'es');
+          });
+
+        const handleCopyShortMissingList = () => {
+          const lines = [
+            `🔍 POR VERIFICAR EN ${cleanStore.toUpperCase()} (${missingItems.length})`,
+            ...missingItems.map(it => {
+              const best = getCheapestStore(it.stores);
+              const fav = it.favoriteVariety ? ` [${it.favoriteVariety}]` : '';
+              const ref = best ? ` — Ref: $${best.priceNum.toFixed(0)} en ${best.storeName}` : '';
+              const mark = missingCheckedIds[`${normStore}:${it.id}`] ? '✅' : '⬜';
+              return `${mark} ${it.name}${fav}${ref}`;
+            })
+          ];
+          const text = lines.join('\n');
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text)
+              .then(() => showToast('success', '📋 Lista Corta Copiada', `${missingItems.length} productos sin precio en ${cleanStore} copiados.`))
+              .catch(() => window.prompt('Copia tu lista corta:', text));
+          } else {
+            window.prompt('Copia tu lista corta:', text);
+          }
+        };
+
+        return (
+          <div className="bg-[#171a24] border border-indigo-500/35 p-4 sm:p-5 rounded-2xl space-y-4 animate-fade-in shadow-2xl">
+            {/* Compact Header */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 shrink-0">
+                  <Search className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-bold text-slate-100 font-outfit">
+                    🔍 Lista Corta: Productos sin precio en <span className="text-indigo-300">{cleanStore}</span> ({missingItems.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Elige una tienda y revisa rápido qué productos ya registrados aún no tienen precio ahí. Al guardar su precio se quitan solos.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 self-end sm:self-center">
+                {missingItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleCopyShortMissingList}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 border border-indigo-500/40 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copiar lista</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsMissingInStoreOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 cursor-pointer"
+                  title="Cerrar lista corta"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Compact Store Picker Row */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {allStoresList.map(stName => {
+                const active = stName.toLowerCase().trim() === normStore;
+                const missingCnt = countMissingForStore(stName);
+                return (
+                  <button
+                    key={stName}
+                    type="button"
+                    onClick={() => setMissingStoreSelected(stName)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
+                      active
+                        ? 'bg-indigo-500 text-white border-indigo-400 shadow'
+                        : 'bg-[#0b0c10] text-slate-300 hover:text-white border-slate-800 hover:border-indigo-500/40'
+                    }`}
+                  >
+                    <span>{stName}</span>
+                    <span className={`text-[10px] px-1.5 rounded-full font-extrabold ${
+                      active ? 'bg-black/25 text-white' : 'bg-slate-800 text-indigo-300'
+                    }`}>
+                      {missingCnt}
+                    </span>
+                  </button>
+                );
+              })}
+
+              <input
+                type="text"
+                list="stores-preset-list"
+                value={missingStoreSelected}
+                onChange={(e) => setMissingStoreSelected(e.target.value)}
+                placeholder="Otra tienda..."
+                className="w-32 bg-[#0b0c10] border border-indigo-500/30 focus:border-indigo-400 rounded-lg py-1 px-2 text-xs text-slate-100 focus:outline-none"
+              />
+            </div>
+
+            {/* Tiny Filter Row */}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[160px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={missingStoreSearch}
+                  onChange={(e) => setMissingStoreSearch(e.target.value)}
+                  placeholder="Filtrar producto..."
+                  className="w-full bg-[#0b0c10] border border-slate-800 focus:border-indigo-400 rounded-lg py-1.5 pl-8 pr-7 text-xs text-slate-100 focus:outline-none"
+                />
+                {missingStoreSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setMissingStoreSearch('')}
+                    className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <select
+                value={missingStoreCategory}
+                onChange={(e) => setMissingStoreCategory(e.target.value)}
+                className="bg-[#0b0c10] border border-slate-800 rounded-lg py-1.5 px-2.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-400 cursor-pointer"
+              >
+                <option value="All">Todas las categorías</option>
+                {categories.filter(c => c !== 'All').map(cat => (
+                  <option key={cat} value={cat}>{cat}</option>
+                ))}
+              </select>
+
+              <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0b0c10] border border-slate-800 text-[11px] font-semibold text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={missingHideDoNotBuy}
+                  onChange={(e) => setMissingHideDoNotBuy(e.target.checked)}
+                  className="accent-indigo-400 cursor-pointer"
+                />
+                <span>Ocultar &quot;No comprar&quot;</span>
+              </label>
+            </div>
+
+            {/* Ultra-Short & Clean 1-Line-Per-Product Checklist */}
+            {missingItems.length === 0 ? (
+              <div className="p-6 text-center rounded-xl bg-[#0b0c10] border border-slate-800 space-y-1">
+                <CheckCircle2 className="w-6 h-6 text-emerald-400 mx-auto" />
+                <p className="text-xs font-bold text-slate-200">
+                  ¡Ya tienes precios registrados en {cleanStore} para todos tus productos de este filtro!
+                </p>
+              </div>
+            ) : (
+              <div className="bg-[#0b0c10] border border-slate-800 rounded-xl divide-y divide-slate-800/80 max-h-[380px] overflow-y-auto">
+                {missingItems.map(item => {
+                  const checkKey = `${normStore}:${item.id}`;
+                  const isTicked = Boolean(missingCheckedIds[checkKey]);
+                  const cheapestOther = getCheapestStore(item.stores);
+                  const isUrgent = item.repurchaseVerdict === 'need_to_buy' || item.repurchaseVerdict === 'running_low';
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={`px-3 py-2 flex items-center justify-between gap-2.5 transition-colors hover:bg-[#171a24]/70 ${
+                        isTicked ? 'opacity-50' : ''
+                      }`}
+                    >
+                      <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={isTicked}
+                          onChange={() => setMissingCheckedIds(prev => ({ ...prev, [checkKey]: !prev[checkKey] }))}
+                          className="accent-indigo-400 w-3.5 h-3.5 cursor-pointer shrink-0"
+                        />
+                        <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span className={`text-xs font-bold truncate ${isTicked ? 'line-through text-slate-400' : 'text-slate-100'}`}>
+                            {item.name}
+                          </span>
+                          {item.favoriteVariety && (
+                            <span className="text-[10px] text-amber-300 font-semibold truncate">
+                              ({item.favoriteVariety})
+                            </span>
+                          )}
+                          {isUrgent && (
+                            <span className="text-[9px] font-extrabold px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35 shrink-0">
+                              🛒
+                            </span>
+                          )}
+                          {item.repurchaseVerdict === 'no' && (
+                            <span className="text-[9px] font-extrabold px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 shrink-0">
+                              🚫 No comprar
+                            </span>
+                          )}
+                        </div>
+                      </label>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="hidden sm:inline text-[11px] text-slate-400 font-medium">
+                          {cheapestOther
+                            ? `Ref: $${cheapestOther.priceNum.toFixed(0)} en ${cheapestOther.storeName}`
+                            : 'Sin precio aún'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenInStoreChecker({
+                            item,
+                            storeName: cleanStore,
+                            variety: item.favoriteVariety || ''
+                          })}
+                          className="px-2.5 py-1 rounded-lg bg-[#e0a96d]/15 hover:bg-[#e0a96d] text-[#e0a96d] hover:text-[#0b0c10] border border-[#e0a96d]/40 text-[11px] font-bold cursor-pointer transition-colors"
+                          title={`Checar y comparar precio de "${item.name}" en ${cleanStore}`}
+                        >
+                          💲 Checar
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         );
       })()}
