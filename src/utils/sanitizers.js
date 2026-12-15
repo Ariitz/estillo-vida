@@ -311,6 +311,10 @@ export const areSameRoutineProduct = (nameA = '', nameB = '') => {
   const b = normalizeRoutineProductKey(nameB);
   if (!a || !b) return false;
   if (a === b || a.includes(b) || b.includes(a)) return true;
+  const stripFillers = (s) => s.replace(/\b(de|del|el|la|los|las|para|con|en|un|una)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  const fa = stripFillers(a);
+  const fb = stripFillers(b);
+  if (fa && fb && (fa === fb || (fa.length >= 6 && fb.length >= 6 && (fa.includes(fb) || fb.includes(fa))))) return true;
   if (a.includes('limpiador') && a.includes('cerave') && b.includes('limpiador') && b.includes('cerave')) return true;
   if (a.includes('faja moldeadora') && b.includes('faja moldeadora')) return true;
   return false;
@@ -339,11 +343,18 @@ export const sanitizeRoutineProduct = (prod, idx = 0) => {
       status = 'to_buy';
     }
     const norm = normalizeRoutineProductKey(cleanName);
+    const parsedStepIdx =
+      prod.stepIndex !== undefined && prod.stepIndex !== null && prod.stepIndex !== '' && Number.isFinite(Number(prod.stepIndex))
+        ? Math.max(0, Math.floor(Number(prod.stepIndex)))
+        : null;
+    const householdItemId = prod.householdItemId ? safeString(prod.householdItemId).trim() : '';
     return {
       id: safeString(prod.id || ('rp-' + (norm.replace(/[^a-z0-9]+/g, '-').slice(0, 32) || idx))),
       name: cleanName,
       status,
-      manualOverride: Boolean(prod.manualOverride)
+      manualOverride: Boolean(prod.manualOverride),
+      ...(parsedStepIdx !== null ? { stepIndex: parsedStepIdx } : {}),
+      ...(householdItemId ? { householdItemId } : {})
     };
   }
   return null;
@@ -382,11 +393,15 @@ export const sanitizeScheduleItem = (item) => {
       // Prefer the entry with manualOverride: true, or the more specific name
       const preferred = sp.manualOverride && !existing.manualOverride ? sp : existing;
       const longerName = (sp.name?.length || 0) > (existing.name?.length || 0) ? sp.name : existing.name;
+      const mergedStepIndex = sp.stepIndex !== undefined ? sp.stepIndex : existing.stepIndex;
+      const mergedHouseholdId = sp.householdItemId || existing.householdItemId;
       mergedProducts[existingIdx] = {
         ...preferred,
         name: longerName,
         status: preferred.status,
-        manualOverride: Boolean(existing.manualOverride || sp.manualOverride)
+        manualOverride: Boolean(existing.manualOverride || sp.manualOverride),
+        ...(mergedStepIndex !== undefined ? { stepIndex: mergedStepIndex } : {}),
+        ...(mergedHouseholdId ? { householdItemId: mergedHouseholdId } : {})
       };
     } else {
       mergedProducts.push(sp);

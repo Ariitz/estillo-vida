@@ -32,10 +32,21 @@ import {
   ShoppingCart,
   Ban,
   Lightbulb,
-  Bot
+  Bot,
+  Package,
+  Search
 } from 'lucide-react';
-import { safeNumber, sanitizeScheduleList, sanitizeSelfCareList, extractRoutineProductsFromText, sanitizeRoutineProduct, areSameRoutineProduct } from '../utils/sanitizers';
-import { findSimilarity } from '../utils/similarity';
+import {
+  safeNumber,
+  sanitizeScheduleList,
+  sanitizeSelfCareList,
+  sanitizeHouseholdItem,
+  sanitizeHouseholdList,
+  extractRoutineProductsFromText,
+  sanitizeRoutineProduct,
+  areSameRoutineProduct
+} from '../utils/sanitizers';
+import { findSimilarity, scoreHouseholdItemSearch } from '../utils/similarity';
 import { 
   getLocalDateString, 
   getYesterdayDateString, 
@@ -92,9 +103,10 @@ export default function ScheduleModule({
   const [newProductDraftStatus, setNewProductDraftStatus] = useState('owned');
   const [newProductsList, setNewProductsList] = useState([]);
   const [routineFilter, setRoutineFilter] = useState('all'); // 'all' | 'active' | 'idea' | 'to_buy' | 'never'
-  const [inlineAddProductItemId, setInlineAddProductItemId] = useState(null);
+  const [inlineAddTarget, setInlineAddTarget] = useState(null); // { itemId, stepIndex: number | null, stepText: string }
   const [inlineProductName, setInlineProductName] = useState('');
   const [inlineProductStatus, setInlineProductStatus] = useState('owned');
+  const [inlineProductCategory, setInlineProductCategory] = useState('Skincare');
   const [copilotProductInput, setCopilotProductInput] = useState('');
   const [isAdding, setIsAdding] = useState(false);
   const [editingItem, setEditingItem] = useState(null);
@@ -196,29 +208,207 @@ export default function ScheduleModule({
       .replace(/\s+/g, ' ')
       .trim();
 
-  const findMatchingHouseholdItem = (productName) => {
-    if (!productName || !Array.isArray(householdItems) || householdItems.length === 0) return null;
+  const safeHouseholdList = sanitizeHouseholdList(householdItems);
+
+  const ROUTINE_TO_CATALOG_VERDICT = {
+    owned: 'yes',
+    to_buy: 'need_to_buy',
+    to_try: 'maybe',
+    never: 'no'
+  };
+
+  const mapCatalogVerdictToRoutineStatus = (verdict) => {
+    if (verdict === 'no') return 'never';
+    if (verdict === 'need_to_buy' || verdict === 'running_low') return 'to_buy';
+    if (verdict === 'maybe') return 'to_try';
+    return 'owned';
+  };
+
+  const getCatalogVerdictMeta = (verdict) => {
+    if (verdict === 'no') return { icon: '🚫', label: 'No comprar', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/35' };
+    if (verdict === 'need_to_buy') return { icon: '🛒', label: 'Por comprar', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/35' };
+    if (verdict === 'running_low') return { icon: '⚠️', label: 'Ya casi se acaba', cls: 'bg-orange-500/20 text-orange-300 border-orange-500/35' };
+    if (verdict === 'maybe') return { icon: '🧪', label: 'Por probar', cls: 'bg-violet-500/20 text-violet-300 border-violet-500/35' };
+    if (verdict === 'buy_later') return { icon: '🔄', label: 'Más adelante', cls: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/35' };
+    return { icon: '✅', label: 'Ya lo tengo', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35' };
+  };
+
+  const inferCatalogCategory = (productName = '', routineTitle = '', stepText = '') => {
+    const ctx = normalizeProductText(`${productName} ${stepText} ${routineTitle}`);
+    if (/shampoo|acondicionador|cabello|puntas|cepillo.*madera|frizz|mascarilla capilar|turbante|aceite.*almendras|romero|chile/i.test(ctx)) {
+      return 'Cabello';
+    }
+    if (/hilo dental|cepillo.*dental|pasta dental|enjuague bucal|raspador lingual|desodorante|perspirex|drysol|jabon|regadera|bano|oral|dientes|higiene/i.test(ctx)) {
+      return 'Higiene';
+    }
+    if (/magnesio|suplemento|vitamina|colageno|omega|probiotico|electrolito|proteina|creatina|pastilla|capsula|te verde|matcha/i.test(ctx)) {
+      return 'Suplementos';
+    }
+    if (/perr|mona|mascota|croqueta|pipeta|veterinar/i.test(ctx)) {
+      return 'Mascota';
+    }
+    if (/protector solar|fps|serum|suero|cafeina|retinol|niacinamida|limpiador|cerave|agua de rosas|rodillo|jade|gua sha|ojeras|rostro|skincare|facial|urea|crema|concha nacar|teatrical|exfoliante/i.test(ctx)) {
+      return 'Skincare';
+    }
+    if (/faja|ropa|lavander|detergente|suavizante|limpieza|hogar/i.test(ctx)) {
+      return 'Hogar';
+    }
+    return 'Skincare';
+  };
+
+  const findMatchingHouseholdItem = (productName, householdItemId = '') => {
+    if (!Array.isArray(safeHouseholdList) || safeHouseholdList.length === 0) return null;
+    if (householdItemId) {
+      const byId = safeHouseholdList.find(h => h && String(h.id) === String(householdItemId));
+      if (byId) return byId;
+    }
+    if (!productName) return null;
     const normProd = normalizeProductText(productName);
     if (!normProd) return null;
-    const stopWords = new Set(['con', 'para', 'del', 'los', 'las', 'una', 'uno', 'por', 'min', 'uso', 'crema', 'jabon', 'serum', 'suero', 'facial', 'corporal', 'medios', 'puntas', 'disuelto']);
+    const stopWords = new Set(['con', 'para', 'del', 'los', 'las', 'una', 'uno', 'por', 'min', 'uso', 'crema', 'jabon', 'serum', 'suero', 'facial', 'corporal', 'medios', 'puntas', 'disuelto', 'solo', 'frio', 'fria']);
     const prodTokens = normProd.split(' ').filter(w => w.length >= 3 && !stopWords.has(w));
 
-    for (const hItem of householdItems) {
+    // 1) Exact match on item name or favoriteVariety/subproducts
+    for (const hItem of safeHouseholdList) {
+      if (!hItem) continue;
+      const normH = normalizeProductText(hItem.name || '');
+      if (normH && normH === normProd) return hItem;
+      const subMatch = (hItem.subproducts || []).some(sp => normalizeProductText(sp) === normProd);
+      if (subMatch) return hItem;
+    }
+
+    // 2) Containment / multi-token match
+    for (const hItem of safeHouseholdList) {
       if (!hItem) continue;
       const normH = normalizeProductText(hItem.name || '');
       if (!normH) continue;
-      if (normH === normProd || normH.includes(normProd) || normProd.includes(normH)) {
+      if (normH.includes(normProd) || normProd.includes(normH)) {
         return hItem;
       }
       if (prodTokens.length > 0) {
-        const hTokens = new Set(normH.split(' ').filter(w => w.length >= 3));
+        const hTokens = new Set(normH.split(' ').filter(w => w.length >= 3 && !stopWords.has(w)));
         const matches = prodTokens.filter(t => hTokens.has(t));
-        if (matches.length >= 2 || (prodTokens.length === 1 && matches.length === 1 && prodTokens[0].length >= 4)) {
+        if (matches.length >= 2 || (prodTokens.length === 1 && matches.length === 1 && prodTokens[0].length >= 5)) {
           return hItem;
         }
       }
     }
     return null;
+  };
+
+  // Search catalog suggestions based on what user types (or proactively from step text when input is empty!)
+  const getCatalogSuggestions = (queryText = '', stepContextText = '') => {
+    if (!Array.isArray(safeHouseholdList) || safeHouseholdList.length === 0) return [];
+    const cleanQ = String(queryText || '').trim();
+
+    if (cleanQ.length >= 2) {
+      return safeHouseholdList
+        .map(hItem => ({ item: hItem, score: scoreHouseholdItemSearch(cleanQ, hItem) }))
+        .filter(entry => entry.score >= 120)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 6)
+        .map(entry => entry.item);
+    }
+
+    // Proactive suggestions from the current step text before user even starts typing
+    const cleanCtx = normalizeProductText(stepContextText);
+    if (!cleanCtx) return [];
+    const genericWords = new Set([
+      'paso', 'lava', 'rostro', 'agua', 'fresca', 'pasa', 'cubo', 'hielo', 'envuelto', 'tela', 'delgada',
+      'durante', 'minutos', 'para', 'drenar', 'aplica', 'toquecitos', 'suaves', 'contorno', 'ojos', 'sella',
+      'protege', 'dedos', 'cuello', 'orejas', 'desenreda', 'cerdas', 'hay', 'gotas', 'solo', 'puntas',
+      'esperar', 'antes', 'dormir', 'manana', 'tarde', 'noche', 'con', 'del', 'las', 'los', 'una', 'por', 'tus', 'que'
+    ]);
+    const ctxTokens = Array.from(new Set(
+      cleanCtx.split(' ').filter(w => w.length >= 4 && !genericWords.has(w))
+    ));
+    if (ctxTokens.length === 0) return [];
+
+    return safeHouseholdList
+      .map(hItem => {
+        const hay = normalizeProductText(`${hItem.name} ${hItem.category} ${hItem.favoriteVariety || ''} ${(hItem.subproducts || []).join(' ')}`);
+        let score = 0;
+        ctxTokens.forEach(tok => {
+          if (hay.includes(tok)) score += 100;
+        });
+        return { item: hItem, score };
+      })
+      .filter(entry => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 5)
+      .map(entry => entry.item);
+  };
+
+  // Upsert a routine product into the main catalog (householdItems) with its exact status verdict
+  const upsertProductIntoCatalog = ({
+    name,
+    status = 'owned',
+    category = '',
+    routineTitle = '',
+    stepText = '',
+    linkedHouseholdId = '',
+    allowFuzzyMatch = false
+  }) => {
+    const cleanName = String(name || '').trim();
+    if (!cleanName || !setHouseholdItems) return { id: linkedHouseholdId || '', created: false };
+
+    const mappedVerdict = ROUTINE_TO_CATALOG_VERDICT[status] || 'yes';
+    const normTarget = normalizeProductText(cleanName);
+
+    let matchedH = null;
+    if (linkedHouseholdId) {
+      matchedH = safeHouseholdList.find(h => h && String(h.id) === String(linkedHouseholdId)) || null;
+    }
+    if (!matchedH) {
+      // Exact name match in catalog
+      matchedH = safeHouseholdList.find(h => h && normalizeProductText(h.name) === normTarget) || null;
+    }
+    if (!matchedH && allowFuzzyMatch) {
+      matchedH = findMatchingHouseholdItem(cleanName);
+    }
+
+    if (matchedH) {
+      setHouseholdItems(prev => {
+        const nextH = (Array.isArray(prev) ? prev : []).map(h =>
+          h && h.id === matchedH.id ? { ...h, repurchaseVerdict: mappedVerdict } : h
+        );
+        persistJsonSafely('aura-household', nextH);
+        return nextH;
+      });
+      return { id: matchedH.id, created: false, catalogName: matchedH.name };
+    }
+
+    const newId = 'item-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4);
+    const resolvedCategory = category || inferCatalogCategory(cleanName, routineTitle, stepText);
+    const statusNoteMap = {
+      owned: 'Agregado desde Mi Rutina Diaria (Ya lo tengo).',
+      to_buy: 'Agregado desde Mi Rutina Diaria (Por comprar).',
+      to_try: 'Agregado desde Mi Rutina Diaria (Por probar).',
+      never: 'Agregado desde Mi Rutina Diaria (No volver a usar/comprar).'
+    };
+    const newCatalogItem = sanitizeHouseholdItem({
+      id: newId,
+      name: cleanName,
+      category: resolvedCategory,
+      stores: [],
+      pendingStores: [],
+      subproducts: [],
+      favoriteVariety: '',
+      varietyOpinions: {},
+      preferredStore: '',
+      repurchaseVerdict: mappedVerdict,
+      notes: `${statusNoteMap[status] || 'Agregado desde Mi Rutina Diaria.'}${routineTitle ? ` • Rutina: ${routineTitle}` : ''}`
+    });
+
+    if (newCatalogItem) {
+      setHouseholdItems(prev => {
+        const nextH = [newCatalogItem, ...(Array.isArray(prev) ? prev : [])];
+        persistJsonSafely('aura-household', nextH);
+        return nextH;
+      });
+      return { id: newCatalogItem.id, created: true, catalogName: newCatalogItem.name };
+    }
+    return { id: '', created: false };
   };
 
   const persistJsonSafely = (key, data) => {
@@ -241,17 +431,16 @@ export default function ScheduleModule({
   const getEffectiveProductStatus = (prod) => {
     if (!prod) return 'owned';
     const validStatuses = ['owned', 'to_buy', 'to_try', 'never'];
+    const matchedH = findMatchingHouseholdItem(prod.name, prod.householdItemId);
+    // If product is explicitly linked to catalog or matches catalog without a divergent manual override, reflect catalog status live
+    if (matchedH && (prod.householdItemId || !prod.manualOverride)) {
+      return mapCatalogVerdictToRoutineStatus(matchedH.repurchaseVerdict);
+    }
     if (prod.manualOverride && validStatuses.includes(prod.status)) {
       return prod.status;
     }
     if (prod.status && ['to_buy', 'to_try', 'never'].includes(prod.status)) {
       return prod.status;
-    }
-    const matchedH = findMatchingHouseholdItem(prod.name);
-    if (matchedH && !prod.manualOverride) {
-      if (matchedH.repurchaseVerdict === 'no') return 'never';
-      if (matchedH.repurchaseVerdict === 'need_to_buy' || matchedH.repurchaseVerdict === 'running_low') return 'to_buy';
-      return 'owned';
     }
     return validStatuses.includes(prod.status) ? prod.status : 'owned';
   };
@@ -332,15 +521,23 @@ export default function ScheduleModule({
   };
 
   const handleSetRoutineProductStatus = (scheduleItemId, productId, nextStatus, explicitProdName = '') => {
-    // Resolve product name synchronously so React 18 batching never leaves it empty
-    let resolvedProdName = String(explicitProdName || '').trim();
-    if (!resolvedProdName) {
-      const targetItem = sanitizeScheduleList(schedule).find(i => String(i.id) === String(scheduleItemId));
-      const foundProd = targetItem?.products?.find(p => p.id === productId);
-      if (foundProd?.name) {
-        resolvedProdName = foundProd.name;
-      }
-    }
+    // Resolve product name & linked catalog id synchronously so React 18 batching never leaves them empty
+    const targetItem = sanitizeScheduleList(schedule).find(i => String(i.id) === String(scheduleItemId));
+    const foundProd = targetItem?.products?.find(p => p.id === productId);
+    let resolvedProdName = String(explicitProdName || foundProd?.name || '').trim();
+    const existingLinkedId = foundProd?.householdItemId || '';
+
+    // Always sync status into the main catalog (update if present, create if missing)
+    const catalogResult = resolvedProdName
+      ? upsertProductIntoCatalog({
+          name: resolvedProdName,
+          status: nextStatus,
+          routineTitle: targetItem?.title || '',
+          stepText: targetItem?.desc || '',
+          linkedHouseholdId: existingLinkedId,
+          allowFuzzyMatch: true
+        })
+      : { id: existingLinkedId, created: false };
 
     setSchedule(prev => {
       const nextList = sanitizeScheduleList(prev).map(item => {
@@ -357,7 +554,12 @@ export default function ScheduleModule({
           if (isMatch) {
             matchedAny = true;
             if (!resolvedProdName && p.name) resolvedProdName = p.name;
-            return { ...p, status: nextStatus, manualOverride: true };
+            return {
+              ...p,
+              status: nextStatus,
+              manualOverride: true,
+              ...(catalogResult.id ? { householdItemId: catalogResult.id } : {})
+            };
           }
           return p;
         });
@@ -368,7 +570,8 @@ export default function ScheduleModule({
               id: productId || ('rp-' + Date.now()),
               name: resolvedProdName,
               status: nextStatus,
-              manualOverride: true
+              manualOverride: true,
+              ...(catalogResult.id ? { householdItemId: catalogResult.id } : {})
             })
           );
         }
@@ -379,50 +582,11 @@ export default function ScheduleModule({
       return nextList;
     });
 
-    if (resolvedProdName && setHouseholdItems) {
-      const matchedH = findMatchingHouseholdItem(resolvedProdName);
-      const verdictMap = { owned: 'yes', to_buy: 'need_to_buy', to_try: 'need_to_buy', never: 'no' };
-      const mappedVerdict = verdictMap[nextStatus] || 'yes';
-
-      if (matchedH) {
-        setHouseholdItems(prev => {
-          const nextH = (Array.isArray(prev) ? prev : []).map(h =>
-            h && h.id === matchedH.id ? { ...h, repurchaseVerdict: mappedVerdict } : h
-          );
-          persistJsonSafely('aura-household', nextH);
-          return nextH;
-        });
-      } else if (nextStatus === 'to_buy' || nextStatus === 'to_try') {
-        setHouseholdItems(prev => {
-          const nextH = [
-            ...(Array.isArray(prev) ? prev : []),
-            {
-              id: 'item-' + Date.now(),
-              name: resolvedProdName,
-              category: 'Skincare',
-              stores: [],
-              pendingStores: [],
-              subproducts: [],
-              favoriteVariety: '',
-              varietyOpinions: {},
-              preferredStore: '',
-              repurchaseVerdict: 'need_to_buy',
-              notes: nextStatus === 'to_try'
-                ? 'Agregado desde Mi Rutina Diaria (Por comprar y probar).'
-                : 'Agregado desde Mi Rutina Diaria (Por comprar).'
-            }
-          ];
-          persistJsonSafely('aura-household', nextH);
-          return nextH;
-        });
-      }
-    }
-
     const statusLabels = {
-      owned: '✅ Ya lo tengo en casa (guardado)',
-      to_buy: '🛒 Por comprar (guardado y sincronizado con Insumos)',
-      to_try: '🧪 Por probar / Por comprar y probar (guardado)',
-      never: '🚫 No volver a usar (puedes quitarlo de la rutina con 🗑️)'
+      owned: catalogResult.created ? '✅ Ya lo tengo (creado y sincronizado en Catálogo)' : '✅ Ya lo tengo (sincronizado con Catálogo)',
+      to_buy: catalogResult.created ? '🛒 Por comprar (agregado al Catálogo)' : '🛒 Por comprar (sincronizado con Catálogo)',
+      to_try: catalogResult.created ? '🧪 Por probar (agregado al Catálogo)' : '🧪 Por probar (sincronizado con Catálogo)',
+      never: catalogResult.created ? '🚫 No usar / No comprar (guardado en Catálogo)' : '🚫 No usar / No comprar (actualizado en Catálogo)'
     };
     if (resolvedProdName) {
       showToast('info', resolvedProdName, statusLabels[nextStatus] || 'Estado actualizado');
@@ -452,66 +616,132 @@ export default function ScheduleModule({
     showToast('info', 'Producto Eliminado de la Rutina', `Se quitó "${prod.name}" de este paso de tu rutina.`);
   };
 
-  const handleAddInlineProductToRoutine = (scheduleItemId) => {
-    const cleanName = inlineProductName.trim();
+  const handleAddInlineProductToRoutine = (scheduleItemId, options = {}) => {
+    const {
+      stepIndex = inlineAddTarget?.stepIndex ?? null,
+      stepText = inlineAddTarget?.stepText || '',
+      selectedCatalogItem = null
+    } = options;
+
+    const cleanName = selectedCatalogItem
+      ? String(selectedCatalogItem.name || '').trim()
+      : inlineProductName.trim();
     if (!cleanName) return;
+
+    const targetItem = sanitizeScheduleList(schedule).find(i => String(i.id) === String(scheduleItemId));
+    const effectiveStatus = selectedCatalogItem
+      ? mapCatalogVerdictToRoutineStatus(selectedCatalogItem.repurchaseVerdict)
+      : inlineProductStatus;
+
+    // If user selected an item from catalog, link it directly; otherwise create or update in catalog automatically!
+    let linkedCatalogId = selectedCatalogItem?.id || '';
+    let createdInCatalog = false;
+    if (!selectedCatalogItem) {
+      const catRes = upsertProductIntoCatalog({
+        name: cleanName,
+        status: effectiveStatus,
+        category: inlineProductCategory,
+        routineTitle: targetItem?.title || '',
+        stepText: stepText || targetItem?.desc || '',
+        linkedHouseholdId: '',
+        allowFuzzyMatch: false
+      });
+      linkedCatalogId = catRes.id || '';
+      createdInCatalog = Boolean(catRes.created);
+    }
 
     setSchedule(prev => {
       const nextList = sanitizeScheduleList(prev).map(item => {
         if (String(item.id) !== String(scheduleItemId)) return item;
         const currentProds = Array.isArray(item.products) ? item.products : extractRoutineProductsFromText(item.desc, item.title);
         const newProd = sanitizeRoutineProduct({
-          id: 'rp-' + Date.now(),
+          id: 'rp-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
           name: cleanName,
-          status: inlineProductStatus,
-          manualOverride: true
+          status: effectiveStatus,
+          manualOverride: true,
+          ...(stepIndex !== null && stepIndex !== undefined ? { stepIndex } : {}),
+          ...(linkedCatalogId ? { householdItemId: linkedCatalogId } : {})
         });
-        const normDesc = normalizeProductText(item.desc || '');
-        const normName = normalizeProductText(cleanName);
-        const updatedDesc = normDesc.includes(normName)
-          ? item.desc
-          : (item.desc ? `${item.desc.replace(/\.\s*$/, '')}, ${cleanName}.` : cleanName);
 
+        // Avoid duplicate product in same routine block; if already exists, update its stepIndex/catalog link/status
+        const existingIdx = currentProds.findIndex(p =>
+          (linkedCatalogId && p.householdItemId === linkedCatalogId) ||
+          normalizeProductText(p.name) === normalizeProductText(cleanName)
+        );
+
+        let updatedProds;
+        if (existingIdx >= 0) {
+          updatedProds = currentProds.map((p, idx) =>
+            idx === existingIdx
+              ? {
+                  ...p,
+                  status: effectiveStatus,
+                  manualOverride: true,
+                  ...(stepIndex !== null && stepIndex !== undefined ? { stepIndex } : {}),
+                  ...(linkedCatalogId ? { householdItemId: linkedCatalogId } : {})
+                }
+              : p
+          );
+        } else {
+          updatedProds = [...currentProds, newProd].filter(Boolean);
+        }
+
+        // Keep step text clean! When attaching to a specific numbered step (stepIndex !== null),
+        // store stepIndex on the product instead of corrupting the end of another step's text.
         return {
           ...item,
-          desc: updatedDesc,
-          products: [...currentProds, newProd].filter(Boolean)
+          products: updatedProds
         };
       });
       persistJsonSafely('aura-schedule', nextList);
       return nextList;
     });
 
-    if (inlineProductStatus === 'to_buy' && setHouseholdItems && !findMatchingHouseholdItem(cleanName)) {
-      setHouseholdItems(prev => [
-        ...(Array.isArray(prev) ? prev : []),
-        {
-          id: 'item-' + Date.now(),
-          name: cleanName,
-          category: 'Skincare',
-          stores: [],
-          pendingStores: [],
-          subproducts: [],
-          favoriteVariety: '',
-          varietyOpinions: {},
-          preferredStore: '',
-          repurchaseVerdict: 'need_to_buy',
-          notes: 'Agregado desde Mi Rutina Diaria.'
-        }
-      ]);
-    }
+    const statusBadgeText = {
+      owned: '✅ Ya lo tengo',
+      to_buy: '🛒 Por comprar',
+      to_try: '🧪 Por probar',
+      never: '🚫 No comprar'
+    }[effectiveStatus] || '';
 
-    showToast('success', 'Producto Agregado al Paso', `Se añadió "${cleanName}" a este bloque de tu rutina.`);
+    showToast(
+      'success',
+      selectedCatalogItem
+        ? '📦 Vinculado desde tu Catálogo'
+        : createdInCatalog
+        ? '✨ Agregado al Paso y al Catálogo'
+        : '✅ Producto Agregado al Paso',
+      selectedCatalogItem
+        ? `"${cleanName}" (${statusBadgeText}) vinculado${stepIndex !== null ? ` al Paso ${stepIndex + 1}` : ''}.`
+        : createdInCatalog
+        ? `"${cleanName}" se añadió${stepIndex !== null ? ` al Paso ${stepIndex + 1}` : ''} y se guardó en tu Catálogo como ${statusBadgeText}.`
+        : `"${cleanName}" actualizado en tu rutina y Catálogo como ${statusBadgeText}.`
+    );
+
     setInlineProductName('');
     setInlineProductStatus('owned');
-    setInlineAddProductItemId(null);
+    setInlineAddTarget(null);
   };
 
   const executeSaveScheduleActivity = (trimmedTitle) => {
     const timeStr = `${newHour}:${newMinute} ${newPeriod}`;
     const cat = calculateCategory(newHour, newMinute, newPeriod);
     const extracted = extractRoutineProductsFromText(newDesc, trimmedTitle);
-    const mergedProducts = [...newProductsList];
+    const mergedProducts = [...newProductsList].map(p => {
+      const catRes = upsertProductIntoCatalog({
+        name: p.name,
+        status: p.status || 'owned',
+        routineTitle: trimmedTitle,
+        stepText: newDesc,
+        linkedHouseholdId: p.householdItemId || '',
+        allowFuzzyMatch: false
+      });
+      return sanitizeRoutineProduct({
+        ...p,
+        ...(catRes.id ? { householdItemId: catRes.id } : {})
+      });
+    }).filter(Boolean);
+
     extracted.forEach(ext => {
       if (!mergedProducts.some(p => normalizeProductText(p.name) === normalizeProductText(ext.name))) {
         mergedProducts.push(ext);
@@ -529,7 +759,11 @@ export default function ScheduleModule({
       products: mergedProducts
     };
 
-    setSchedule([...schedule, newItem]);
+    setSchedule(prev => {
+      const nextList = sanitizeScheduleList([...(Array.isArray(prev) ? prev : []), newItem]);
+      persistJsonSafely('aura-schedule', nextList);
+      return nextList;
+    });
     setNewTitle('');
     setNewDesc('');
     setNewRoutineStatus('active');
@@ -622,16 +856,34 @@ export default function ScheduleModule({
 
   const handleSaveEdit = () => {
     if (!editingItem.title.trim()) return;
+    const syncedProducts = (Array.isArray(editingItem.products) ? editingItem.products : []).map(p => {
+      if (!p || !p.name) return null;
+      const catRes = upsertProductIntoCatalog({
+        name: p.name,
+        status: p.status || 'owned',
+        routineTitle: editingItem.title,
+        stepText: editingItem.desc || '',
+        linkedHouseholdId: p.householdItemId || '',
+        allowFuzzyMatch: Boolean(!p.manualOverride)
+      });
+      return sanitizeRoutineProduct({
+        ...p,
+        ...(catRes.id ? { householdItemId: catRes.id } : {})
+      });
+    }).filter(Boolean);
+
+    const updatedEditingItem = { ...editingItem, products: syncedProducts };
+
     setSchedule(prev => {
       const nextList = sanitizeScheduleList(
         (Array.isArray(prev) ? prev : []).map(item =>
-          String(item.id) === String(editingItem.id) ? editingItem : item
+          String(item.id) === String(editingItem.id) ? updatedEditingItem : item
         )
       );
       persistJsonSafely('aura-schedule', nextList);
       return nextList;
     });
-    showToast('success', 'Actividad Actualizada', `Se guardó "${editingItem.title}"`);
+    showToast('success', 'Actividad Actualizada', `Se guardó "${editingItem.title}" y se sincronizaron sus productos con tu Catálogo.`);
     setEditingItem(null);
   };
 
@@ -686,6 +938,7 @@ export default function ScheduleModule({
   };
 
   const renderInlineProductBadge = (item, prod, matchedText, key) => {
+    const matchedCatalog = findMatchingHouseholdItem(prod.name, prod.householdItemId);
     const effStatus = getEffectiveProductStatus(prod);
     const isOwned = effStatus === 'owned';
     const isToBuy = effStatus === 'to_buy';
@@ -715,6 +968,14 @@ export default function ScheduleModule({
         <span className={`font-semibold ${isNever ? 'line-through text-rose-300/85' : ''}`}>
           {matchedText || prod.name}
         </span>
+        {matchedCatalog && (
+          <span
+            className="text-[9px] text-sky-300/90"
+            title={`En tu Catálogo: "${matchedCatalog.name}" (${getCatalogVerdictMeta(matchedCatalog.repurchaseVerdict).label})`}
+          >
+            📦
+          </span>
+        )}
         <span
           className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1 py-0.2 rounded bg-black/25"
           title={`Estado actual: ${statusBadgeMeta.icon} ${statusBadgeMeta.label}`}
@@ -795,35 +1056,67 @@ export default function ScheduleModule({
     );
   };
 
-  const renderDescriptionWithInlineProducts = (item) => {
-    const rawDesc = String(item?.desc || '');
-    const itemProducts = Array.isArray(item?.products) ? item.products.filter(p => p && p.name) : [];
-    if (!rawDesc) return { inlineNodes: null, unmatchedProducts: itemProducts };
-    if (itemProducts.length === 0) {
-      return { inlineNodes: rawDesc, unmatchedProducts: [] };
+  // Split a routine description into numbered steps (handles both newline-separated and inline "5. ... 6. ...")
+  const parseDescriptionIntoSteps = (rawDesc = '') => {
+    const text = String(rawDesc || '').trim();
+    if (!text) return [];
+    const markerRegex = /(?:^|\n|\s)(\d{1,2})\.\s+(?=\S)/g;
+    const markers = [];
+    let m;
+    while ((m = markerRegex.exec(text)) !== null) {
+      const num = parseInt(m[1], 10);
+      // Avoid matching decimal numbers like "1. 5" or random numbers when sequence doesn't start at 1
+      const matchStart = m.index + (m[0].startsWith(m[1]) ? 0 : 1);
+      markers.push({ num, start: matchStart, contentStart: m.index + m[0].length });
     }
+    // Only treat as step-by-step if we found at least 2 numbered steps starting at 1 (and ascending)
+    const seqMarkers = [];
+    let expected = 1;
+    for (const mk of markers) {
+      if (mk.num === expected) {
+        seqMarkers.push(mk);
+        expected += 1;
+      }
+    }
+    if (seqMarkers.length < 2) return [];
 
-    // Sort longest product names first so specific products match before shorter substrings
+    const steps = [];
+    const intro = text.slice(0, seqMarkers[0].start).trim();
+    for (let i = 0; i < seqMarkers.length; i++) {
+      const curr = seqMarkers[i];
+      const next = seqMarkers[i + 1];
+      const stepContent = text.slice(curr.contentStart, next ? next.start : text.length).trim();
+      steps.push({
+        index: i,
+        stepNumber: curr.num,
+        text: stepContent
+      });
+    }
+    return { intro, steps };
+  };
+
+  const renderTextSegmentWithProducts = (item, segmentText, itemProducts, matchedProdIdsSet, keyPrefix) => {
+    const rawSeg = String(segmentText || '');
+    if (!rawSeg) return null;
+    if (!itemProducts || itemProducts.length === 0) return rawSeg;
+
     const sortedProds = [...itemProducts].sort((a, b) => b.name.length - a.name.length);
     const patternParts = sortedProds
       .map(p => buildFlexibleProductRegexPattern(p.name))
       .filter(Boolean);
 
-    if (patternParts.length === 0) {
-      return { inlineNodes: rawDesc, unmatchedProducts: itemProducts };
-    }
+    if (patternParts.length === 0) return rawSeg;
 
     const combinedRegex = new RegExp(`(${patternParts.join('|')})`, 'gi');
-    const matchedProdIds = new Set();
     const nodes = [];
     let lastIndex = 0;
     let match;
 
-    while ((match = combinedRegex.exec(rawDesc)) !== null) {
+    while ((match = combinedRegex.exec(rawSeg)) !== null) {
       const matchStart = match.index;
       const matchedStr = match[0];
       if (matchStart > lastIndex) {
-        nodes.push(rawDesc.slice(lastIndex, matchStart));
+        nodes.push(rawSeg.slice(lastIndex, matchStart));
       }
 
       const normMatched = normalizeProductText(matchedStr);
@@ -839,8 +1132,8 @@ export default function ScheduleModule({
         });
 
       if (matchedProd) {
-        matchedProdIds.add(matchedProd.id);
-        nodes.push(renderInlineProductBadge(item, matchedProd, matchedStr, `${item.id}-inline-${matchStart}`));
+        matchedProdIdsSet.add(matchedProd.id);
+        nodes.push(renderInlineProductBadge(item, matchedProd, matchedStr, `${keyPrefix}-inline-${matchStart}`));
       } else {
         nodes.push(matchedStr);
       }
@@ -848,12 +1141,224 @@ export default function ScheduleModule({
       lastIndex = matchStart + matchedStr.length;
     }
 
-    if (lastIndex < rawDesc.length) {
-      nodes.push(rawDesc.slice(lastIndex));
+    if (lastIndex < rawSeg.length) {
+      nodes.push(rawSeg.slice(lastIndex));
+    }
+    return nodes;
+  };
+
+  const renderDescriptionWithInlineProducts = (item) => {
+    const rawDesc = String(item?.desc || '');
+    const itemProducts = Array.isArray(item?.products) ? item.products.filter(p => p && p.name) : [];
+    const matchedProdIds = new Set();
+
+    if (!rawDesc) {
+      return { parsedSteps: null, inlineNodes: null, unmatchedProducts: itemProducts };
     }
 
+    const parsed = parseDescriptionIntoSteps(rawDesc);
+    if (parsed && Array.isArray(parsed.steps) && parsed.steps.length >= 2) {
+      const introNodes = parsed.intro
+        ? renderTextSegmentWithProducts(item, parsed.intro, itemProducts, matchedProdIds, `${item.id}-intro`)
+        : null;
+
+      const renderedSteps = parsed.steps.map(step => {
+        const stepNodes = renderTextSegmentWithProducts(
+          item,
+          step.text,
+          itemProducts,
+          matchedProdIds,
+          `${item.id}-step-${step.index}`
+        );
+        // Products explicitly attached to this step that weren't already rendered inline in this step's text
+        const attachedHere = itemProducts.filter(
+          p => p.stepIndex === step.index && !matchedProdIds.has(p.id)
+        );
+        attachedHere.forEach(p => matchedProdIds.add(p.id));
+        return {
+          ...step,
+          nodes: stepNodes,
+          attachedProducts: attachedHere
+        };
+      });
+
+      const unmatchedProducts = itemProducts.filter(p => !matchedProdIds.has(p.id));
+      return {
+        parsedSteps: { introNodes, steps: renderedSteps },
+        inlineNodes: null,
+        unmatchedProducts
+      };
+    }
+
+    const inlineNodes = renderTextSegmentWithProducts(item, rawDesc, itemProducts, matchedProdIds, `${item.id}-body`);
     const unmatchedProducts = itemProducts.filter(p => !matchedProdIds.has(p.id));
-    return { inlineNodes: nodes, unmatchedProducts };
+    return { parsedSteps: null, inlineNodes, unmatchedProducts };
+  };
+
+  // Catalog-aware inline product adder (works inside ANY numbered step OR at routine block level)
+  const renderInlineProductAdderBox = (item, stepIndex = null, stepText = '') => {
+    const suggestions = getCatalogSuggestions(inlineProductName, stepText || item.desc || '');
+    const cleanTyped = inlineProductName.trim();
+    const exactCatalogMatch = cleanTyped
+      ? safeHouseholdList.find(h => h && normalizeProductText(h.name) === normalizeProductText(cleanTyped))
+      : null;
+
+    const statusMetaLabel = {
+      owned: '✅ Ya lo tengo',
+      to_buy: '🛒 Por comprar',
+      to_try: '🧪 Por probar',
+      never: '🚫 No comprar'
+    }[inlineProductStatus] || '✅ Ya lo tengo';
+
+    return (
+      <div className="mt-2 w-full bg-[#171a24] border border-[#e0a96d]/45 rounded-xl p-2.5 space-y-2 shadow-lg animate-fade-in">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[10px] font-bold text-[#e0a96d] flex items-center gap-1">
+            <Package className="w-3 h-3" />
+            <span>
+              {stepIndex !== null
+                ? `Agregar producto al Paso ${stepIndex + 1} (busca en Catálogo o crea nuevo)`
+                : 'Agregar producto a esta rutina (busca en Catálogo o crea nuevo)'}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setInlineAddTarget(null);
+              setInlineProductName('');
+            }}
+            className="text-slate-400 hover:text-slate-200 px-1 text-xs cursor-pointer"
+            title="Cancelar"
+          >
+            ×
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="relative flex-1 min-w-[170px]">
+            <Search className="w-3 h-3 text-slate-400 absolute left-2 top-2 pointer-events-none" />
+            <input
+              type="text"
+              value={inlineProductName}
+              onChange={(e) => {
+                const val = e.target.value;
+                setInlineProductName(val);
+                if (val.trim().length >= 3) {
+                  setInlineProductCategory(inferCatalogCategory(val, item.title, stepText));
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleAddInlineProductToRoutine(item.id, { stepIndex, stepText });
+                } else if (e.key === 'Escape') {
+                  setInlineAddTarget(null);
+                }
+              }}
+              placeholder="Ej. Protector Solar, Sérum, marca nueva..."
+              className="w-full bg-[#0b0c10] border border-slate-700 focus:border-[#e0a96d] rounded-lg pl-6 pr-2 py-1 text-[11px] text-slate-100 focus:outline-none"
+              autoFocus
+            />
+          </div>
+
+          <select
+            value={inlineProductStatus}
+            onChange={(e) => setInlineProductStatus(e.target.value)}
+            className="bg-[#0b0c10] border border-slate-700 rounded-lg px-2 py-1 text-[10px] text-slate-200 cursor-pointer"
+          >
+            <option value="owned">✅ Lo tengo</option>
+            <option value="to_buy">🛒 Por comprar</option>
+            <option value="to_try">🧪 Por probar</option>
+            <option value="never">🚫 No usar</option>
+          </select>
+
+          {!exactCatalogMatch && cleanTyped.length >= 2 && (
+            <select
+              value={inlineProductCategory}
+              onChange={(e) => setInlineProductCategory(e.target.value)}
+              className="bg-[#0b0c10] border border-slate-700 rounded-lg px-2 py-1 text-[10px] text-slate-300 cursor-pointer"
+              title="Categoría con la que se guardará en tu Catálogo"
+            >
+              <option value="Skincare">Skincare</option>
+              <option value="Cabello">Cabello</option>
+              <option value="Higiene">Higiene</option>
+              <option value="Suplementos">Suplementos</option>
+              <option value="Hogar">Hogar</option>
+              <option value="Alimentos">Alimentos</option>
+              <option value="Mascota">Mascota</option>
+            </select>
+          )}
+
+          <button
+            type="button"
+            onClick={() => handleAddInlineProductToRoutine(item.id, { stepIndex, stepText })}
+            disabled={!cleanTyped}
+            className="bg-[#e0a96d] hover:bg-[#f5d4af] disabled:opacity-40 text-[#0b0c10] font-bold text-[10px] px-2.5 py-1 rounded-lg cursor-pointer transition-colors"
+          >
+            {exactCatalogMatch ? 'Vincular' : 'Guardar'}
+          </button>
+        </div>
+
+        {/* Auto-save indicator when typing a brand new product not in catalog */}
+        {cleanTyped.length >= 2 && (
+          <div className={`text-[10px] px-2 py-1 rounded-lg border flex items-center justify-between gap-2 ${
+            exactCatalogMatch
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+              : 'bg-sky-500/10 border-sky-500/30 text-sky-200'
+          }`}>
+            {exactCatalogMatch ? (
+              <span>
+                📦 Ya existe en tu Catálogo (<strong>{exactCatalogMatch.name}</strong>) — se vinculará y actualizará a <strong>{statusMetaLabel}</strong>.
+              </span>
+            ) : (
+              <span>
+                ✨ Nuevo producto: al guardar se agregará automáticamente a tu <strong>Catálogo ({inlineProductCategory})</strong> como <strong>{statusMetaLabel}</strong>.
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Live Catalog Suggestions Dropdown */}
+        {suggestions.length > 0 && (
+          <div className="space-y-1 pt-1 border-t border-slate-800">
+            <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400 block">
+              {cleanTyped.length >= 2
+                ? `📦 Coincidencias ya registradas en tu Catálogo (${suggestions.length}) — clic para usar:`
+                : '📦 Sugerencias de tu Catálogo relacionadas con este paso — clic para vincular:'}
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+              {suggestions.map(hItem => {
+                const vMeta = getCatalogVerdictMeta(hItem.repurchaseVerdict);
+                return (
+                  <button
+                    key={hItem.id}
+                    type="button"
+                    onClick={() => handleAddInlineProductToRoutine(item.id, {
+                      stepIndex,
+                      stepText,
+                      selectedCatalogItem: hItem
+                    })}
+                    className="flex items-center justify-between gap-1.5 text-left bg-[#0b0c10] hover:bg-[#e0a96d]/10 border border-slate-800 hover:border-[#e0a96d]/40 rounded-lg px-2 py-1.5 transition-all cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <span className="text-[11px] font-bold text-slate-100 block truncate">
+                        {hItem.name}
+                      </span>
+                      <span className="text-[9px] text-slate-400 block truncate">
+                        {hItem.category}{hItem.favoriteVariety ? ` • ⭐ ${hItem.favoriteVariety}` : ''}
+                      </span>
+                    </div>
+                    <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${vMeta.cls}`}>
+                      {vMeta.icon} {vMeta.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    );
   };
 
   const dailySections = {
@@ -1774,12 +2279,54 @@ export default function ScheduleModule({
                         +
                       </button>
                     </div>
+                    {newProductDraft.trim().length >= 2 && (() => {
+                      const matches = getCatalogSuggestions(newProductDraft, '');
+                      return (
+                        <div className="mt-1.5 space-y-1">
+                          {matches.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {matches.slice(0, 4).map(h => {
+                                const vm = getCatalogVerdictMeta(h.repurchaseVerdict);
+                                return (
+                                  <button
+                                    key={h.id}
+                                    type="button"
+                                    onClick={() => {
+                                      setNewProductsList(prev => [
+                                        ...prev,
+                                        {
+                                          id: 'rp-' + Date.now() + '-' + Math.random().toString(36).substr(2, 3),
+                                          name: h.name,
+                                          status: mapCatalogVerdictToRoutineStatus(h.repurchaseVerdict),
+                                          householdItemId: h.id,
+                                          manualOverride: true
+                                        }
+                                      ]);
+                                      setNewProductDraft('');
+                                    }}
+                                    className="text-[10px] bg-[#0b0c10] hover:bg-[#e0a96d]/15 border border-slate-700 hover:border-[#e0a96d]/45 px-2 py-0.5 rounded-lg text-slate-200 cursor-pointer inline-flex items-center gap-1"
+                                  >
+                                    <span>📦 {h.name}</span>
+                                    <span className="opacity-80">{vm.icon}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <span className="text-[10px] text-sky-300/90 block">
+                              ✨ No está en tu Catálogo: al guardar la rutina se agregará automáticamente con su etiqueta.
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                     {newProductsList.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 mt-2">
                         {newProductsList.map((p) => (
                           <span key={p.id} className="inline-flex items-center gap-1 text-[10px] bg-[#171a24] border border-slate-700 px-2 py-0.5 rounded-full text-slate-200">
-                            <span>{p.status === 'owned' ? '✅' : p.status === 'to_buy' ? '🛒' : '🚫'}</span>
+                            <span>{p.status === 'owned' ? '✅' : p.status === 'to_buy' ? '🛒' : p.status === 'to_try' ? '🧪' : '🚫'}</span>
                             <span>{p.name}</span>
+                            {p.householdItemId && <span title="Vinculado al Catálogo">📦</span>}
                             <button
                               type="button"
                               onClick={() => setNewProductsList(prev => prev.filter(x => x.id !== p.id))}
@@ -1906,83 +2453,110 @@ export default function ScheduleModule({
                                   </div>
 
                                   {(() => {
-                                    const { inlineNodes, unmatchedProducts } = renderDescriptionWithInlineProducts(item);
+                                    const { parsedSteps, inlineNodes, unmatchedProducts } = renderDescriptionWithInlineProducts(item);
+                                    const isBlockAdderOpen = inlineAddTarget && String(inlineAddTarget.itemId) === String(item.id) && inlineAddTarget.stepIndex === null;
                                     return (
                                       <>
-                                        {item.desc && (
-                                          <div className={`text-xs text-slate-300 mt-1.5 whitespace-pre-line leading-7 ${item.completed ? 'text-slate-600' : ''}`}>
-                                            {inlineNodes}
+                                        {parsedSteps ? (
+                                          <div className="mt-2 space-y-2">
+                                            {parsedSteps.introNodes && (
+                                              <div className={`text-xs text-slate-300 leading-6 ${item.completed ? 'text-slate-600' : ''}`}>
+                                                {parsedSteps.introNodes}
+                                              </div>
+                                            )}
+                                            <ol className="space-y-1.5">
+                                              {parsedSteps.steps.map(step => {
+                                                const isStepAdderOpen =
+                                                  inlineAddTarget &&
+                                                  String(inlineAddTarget.itemId) === String(item.id) &&
+                                                  inlineAddTarget.stepIndex === step.index;
+
+                                                return (
+                                                  <li
+                                                    key={`${item.id}-st-${step.index}`}
+                                                    className="bg-[#171a24]/65 border border-slate-800/80 hover:border-[#e0a96d]/25 rounded-xl px-2.5 py-2 transition-colors"
+                                                  >
+                                                    <div className="flex items-start gap-2">
+                                                      <span className="w-5 h-5 rounded-full bg-[#e0a96d]/15 border border-[#e0a96d]/35 text-[#e0a96d] font-extrabold text-[10px] flex items-center justify-center shrink-0 mt-0.5">
+                                                        {step.stepNumber}
+                                                      </span>
+                                                      <div className="flex-1 min-w-0">
+                                                        <div className={`text-xs text-slate-200 leading-6 ${item.completed ? 'text-slate-600' : ''}`}>
+                                                          {step.nodes}
+                                                        </div>
+
+                                                        {/* Products attached to this step + per-step "+ Producto" button */}
+                                                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                                                          {step.attachedProducts.map(prod =>
+                                                            renderInlineProductBadge(item, prod, prod.name, `${item.id}-step-${step.index}-att-${prod.id}`)
+                                                          )}
+                                                          {!isStepAdderOpen && (
+                                                            <button
+                                                              type="button"
+                                                              onClick={() => {
+                                                                setInlineAddTarget({
+                                                                  itemId: item.id,
+                                                                  stepIndex: step.index,
+                                                                  stepText: step.text
+                                                                });
+                                                                setInlineProductName('');
+                                                                setInlineProductStatus('owned');
+                                                                setInlineProductCategory(inferCatalogCategory('', item.title, step.text));
+                                                              }}
+                                                              className="text-[10px] font-semibold text-slate-400 hover:text-[#e0a96d] bg-[#0b0c10]/70 hover:bg-[#0b0c10] border border-dashed border-slate-700/80 hover:border-[#e0a96d]/45 px-1.5 py-0.5 rounded-md transition-all cursor-pointer inline-flex items-center gap-0.5"
+                                                              title={`Agregar o vincular producto del catálogo al Paso ${step.stepNumber}`}
+                                                            >
+                                                              <Plus className="w-2.5 h-2.5" />
+                                                              <span>Producto</span>
+                                                            </button>
+                                                          )}
+                                                        </div>
+
+                                                        {isStepAdderOpen && renderInlineProductAdderBox(item, step.index, step.text)}
+                                                      </div>
+                                                    </div>
+                                                  </li>
+                                                );
+                                              })}
+                                            </ol>
                                           </div>
+                                        ) : (
+                                          item.desc && (
+                                            <div className={`text-xs text-slate-300 mt-1.5 whitespace-pre-line leading-7 ${item.completed ? 'text-slate-600' : ''}`}>
+                                              {inlineNodes}
+                                            </div>
+                                          )
                                         )}
 
-                                        {/* Extra products not literally inside desc + Quick inline button to add a product */}
+                                        {/* Extra products not literally inside desc + Block-level Catalog-aware "+ Producto" */}
                                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
                                           {unmatchedProducts.map((prod) =>
                                             renderInlineProductBadge(item, prod, prod.name, `${item.id}-extra-${prod.id}`)
                                           )}
 
-                                          {inlineAddProductItemId === item.id ? (
-                                            <div className="inline-flex items-center gap-1 bg-[#171a24] border border-[#e0a96d]/40 rounded-lg p-1">
-                                              <input
-                                                type="text"
-                                                value={inlineProductName}
-                                                onChange={(e) => setInlineProductName(e.target.value)}
-                                                onKeyDown={(e) => {
-                                                  if (e.key === 'Enter') {
-                                                    e.preventDefault();
-                                                    handleAddInlineProductToRoutine(item.id);
-                                                  } else if (e.key === 'Escape') {
-                                                    setInlineAddProductItemId(null);
-                                                  }
-                                                }}
-                                                placeholder="Nombre del producto..."
-                                                className="bg-[#0b0c10] border border-slate-700 rounded px-2 py-0.5 text-[11px] text-slate-100 w-36 focus:outline-none focus:border-[#e0a96d]"
-                                                autoFocus
-                                              />
-                                              <select
-                                                value={inlineProductStatus}
-                                                onChange={(e) => setInlineProductStatus(e.target.value)}
-                                                className="bg-[#0b0c10] border border-slate-700 rounded px-1.5 py-0.5 text-[10px] text-slate-200 cursor-pointer"
-                                              >
-                                                <option value="owned">✅ Lo tengo</option>
-                                                <option value="to_buy">🛒 Por comprar</option>
-                                                <option value="to_try">🧪 Por probar</option>
-                                                <option value="never">🚫 No usar</option>
-                                              </select>
-                                              <button
-                                                type="button"
-                                                onClick={() => handleAddInlineProductToRoutine(item.id)}
-                                                className="bg-[#e0a96d] text-[#0b0c10] font-bold text-[10px] px-2 py-0.5 rounded cursor-pointer"
-                                              >
-                                                Guardar
-                                              </button>
-                                              <button
-                                                type="button"
-                                                onClick={() => {
-                                                  setInlineAddProductItemId(null);
-                                                  setInlineProductName('');
-                                                }}
-                                                className="text-slate-400 hover:text-slate-200 px-1 text-xs cursor-pointer"
-                                              >
-                                                ×
-                                              </button>
-                                            </div>
-                                          ) : (
+                                          {!isBlockAdderOpen && (
                                             <button
                                               type="button"
                                               onClick={() => {
-                                                setInlineAddProductItemId(item.id);
+                                                setInlineAddTarget({
+                                                  itemId: item.id,
+                                                  stepIndex: null,
+                                                  stepText: item.desc || item.title || ''
+                                                });
                                                 setInlineProductName('');
                                                 setInlineProductStatus('owned');
+                                                setInlineProductCategory(inferCatalogCategory('', item.title, item.desc || ''));
                                               }}
                                               className="text-[10px] font-semibold text-slate-400 hover:text-[#e0a96d] bg-[#171a24]/60 hover:bg-[#171a24] border border-dashed border-slate-700 hover:border-[#e0a96d]/40 px-2 py-1 rounded-lg transition-all cursor-pointer flex items-center gap-1"
-                                              title="Agregar un producto o idea a este paso de la rutina"
+                                              title="Agregar un producto del catálogo o crear uno nuevo para esta rutina"
                                             >
                                               <Plus className="w-3 h-3" />
-                                              <span>Producto</span>
+                                              <span>{parsedSteps ? 'Producto general' : 'Producto'}</span>
                                             </button>
                                           )}
                                         </div>
+
+                                        {isBlockAdderOpen && renderInlineProductAdderBox(item, null, item.desc || item.title || '')}
                                       </>
                                     );
                                   })()}
@@ -2607,6 +3181,48 @@ export default function ScheduleModule({
                     +
                   </button>
                 </div>
+                {editProductDraft.trim().length >= 2 && (() => {
+                  const matches = getCatalogSuggestions(editProductDraft, '');
+                  return (
+                    <div className="mb-2 space-y-1">
+                      {matches.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {matches.slice(0, 4).map(h => {
+                            const vm = getCatalogVerdictMeta(h.repurchaseVerdict);
+                            return (
+                              <button
+                                key={h.id}
+                                type="button"
+                                onClick={() => {
+                                  const nextProds = [
+                                    ...(Array.isArray(editingItem.products) ? editingItem.products : []),
+                                    {
+                                      id: 'rp-' + Date.now() + '-' + Math.random().toString(36).substr(2, 3),
+                                      name: h.name,
+                                      status: mapCatalogVerdictToRoutineStatus(h.repurchaseVerdict),
+                                      householdItemId: h.id,
+                                      manualOverride: true
+                                    }
+                                  ];
+                                  setEditingItem({ ...editingItem, products: nextProds });
+                                  setEditProductDraft('');
+                                }}
+                                className="text-[10px] bg-[#0b0c10] hover:bg-[#e0a96d]/15 border border-slate-700 hover:border-[#e0a96d]/45 px-2 py-0.5 rounded-lg text-slate-200 cursor-pointer inline-flex items-center gap-1"
+                              >
+                                <span>📦 {h.name}</span>
+                                <span className="opacity-80">{vm.icon}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <span className="text-[10px] text-sky-300/90 block">
+                          ✨ Nuevo en Catálogo: al guardar se registrará automáticamente con su etiqueta.
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
                 {Array.isArray(editingItem.products) && editingItem.products.length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
                     {editingItem.products.map((prod) => (
