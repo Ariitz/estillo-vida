@@ -393,7 +393,10 @@ export const sanitizeScheduleItem = (item) => {
       // Prefer the entry with manualOverride: true, or the more specific name
       const preferred = sp.manualOverride && !existing.manualOverride ? sp : existing;
       const longerName = (sp.name?.length || 0) > (existing.name?.length || 0) ? sp.name : existing.name;
-      const mergedStepIndex = sp.stepIndex !== undefined ? sp.stepIndex : existing.stepIndex;
+      const hasValidStep = (v) => v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v));
+      const mergedStepIndex = hasValidStep(sp.stepIndex)
+        ? Math.max(0, Math.floor(Number(sp.stepIndex)))
+        : (hasValidStep(existing.stepIndex) ? Math.max(0, Math.floor(Number(existing.stepIndex))) : undefined);
       const mergedHouseholdId = sp.householdItemId || existing.householdItemId;
       mergedProducts[existingIdx] = {
         ...preferred,

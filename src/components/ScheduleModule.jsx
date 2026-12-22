@@ -616,12 +616,49 @@ export default function ScheduleModule({
     showToast('info', 'Producto Eliminado de la Rutina', `Se quitó "${prod.name}" de este paso de tu rutina.`);
   };
 
+  const handleAssignProductToStep = (scheduleItemId, prod, targetStepIndex) => {
+    if (!prod) return;
+    const hasStep = targetStepIndex !== null && targetStepIndex !== undefined && targetStepIndex !== '';
+    const parsedIdx = hasStep ? Math.max(0, Math.floor(Number(targetStepIndex))) : undefined;
+
+    setSchedule(prev => {
+      const nextList = sanitizeScheduleList(prev).map(item => {
+        if (String(item.id) !== String(scheduleItemId)) return item;
+        const currentProds = Array.isArray(item.products) ? item.products : extractRoutineProductsFromText(item.desc, item.title);
+        const updatedProds = currentProds.map(p => {
+          if (p.id === prod.id || areSameRoutineProduct(p.name, prod.name)) {
+            const copy = { ...p, manualOverride: true };
+            if (parsedIdx !== undefined) {
+              copy.stepIndex = parsedIdx;
+            } else {
+              delete copy.stepIndex;
+            }
+            return sanitizeRoutineProduct(copy);
+          }
+          return p;
+        }).filter(Boolean);
+        return { ...item, products: updatedProds };
+      });
+      const cleanList = sanitizeScheduleList(nextList);
+      persistJsonSafely('aura-schedule', cleanList);
+      return cleanList;
+    });
+
+    showToast(
+      'success',
+      parsedIdx !== undefined ? `📌 Movido al Paso ${parsedIdx + 1}` : '📌 Movido a General',
+      `"${prod.name}" ahora aparece en ${parsedIdx !== undefined ? `el Paso ${parsedIdx + 1}` : 'productos generales'}.`
+    );
+  };
+
   const handleAddInlineProductToRoutine = (scheduleItemId, options = {}) => {
-    const {
-      stepIndex = inlineAddTarget?.stepIndex ?? null,
-      stepText = inlineAddTarget?.stepText || '',
-      selectedCatalogItem = null
-    } = options;
+    const rawStepIndex = options.stepIndex !== undefined ? options.stepIndex : (inlineAddTarget?.stepIndex ?? null);
+    const stepIndex =
+      rawStepIndex !== null && rawStepIndex !== undefined && rawStepIndex !== '' && Number.isFinite(Number(rawStepIndex))
+        ? Math.max(0, Math.floor(Number(rawStepIndex)))
+        : null;
+    const stepText = options.stepText !== undefined ? options.stepText : (inlineAddTarget?.stepText || '');
+    const selectedCatalogItem = options.selectedCatalogItem || null;
 
     const cleanName = selectedCatalogItem
       ? String(selectedCatalogItem.name || '').trim()
@@ -654,47 +691,35 @@ export default function ScheduleModule({
       const nextList = sanitizeScheduleList(prev).map(item => {
         if (String(item.id) !== String(scheduleItemId)) return item;
         const currentProds = Array.isArray(item.products) ? item.products : extractRoutineProductsFromText(item.desc, item.title);
-        const newProd = sanitizeRoutineProduct({
-          id: 'rp-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
-          name: cleanName,
+        const isSameEntry = (p) =>
+          (linkedCatalogId && p.householdItemId && String(p.householdItemId) === String(linkedCatalogId)) ||
+          normalizeProductText(p.name) === normalizeProductText(cleanName) ||
+          areSameRoutineProduct(p.name, cleanName);
+
+        const existingMatch = currentProds.find(isSameEntry);
+        const remainingProds = currentProds.filter(p => !isSameEntry(p));
+
+        const resolvedName = selectedCatalogItem
+          ? cleanName
+          : (existingMatch && existingMatch.name.length > cleanName.length ? existingMatch.name : cleanName);
+
+        const mergedProd = sanitizeRoutineProduct({
+          id: existingMatch?.id || ('rp-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4)),
+          name: resolvedName,
           status: effectiveStatus,
           manualOverride: true,
-          ...(stepIndex !== null && stepIndex !== undefined ? { stepIndex } : {}),
-          ...(linkedCatalogId ? { householdItemId: linkedCatalogId } : {})
+          ...(stepIndex !== null ? { stepIndex } : (existingMatch?.stepIndex !== undefined ? { stepIndex: existingMatch.stepIndex } : {})),
+          ...(linkedCatalogId ? { householdItemId: linkedCatalogId } : (existingMatch?.householdItemId ? { householdItemId: existingMatch.householdItemId } : {}))
         });
 
-        // Avoid duplicate product in same routine block; if already exists, update its stepIndex/catalog link/status
-        const existingIdx = currentProds.findIndex(p =>
-          (linkedCatalogId && p.householdItemId === linkedCatalogId) ||
-          normalizeProductText(p.name) === normalizeProductText(cleanName)
-        );
-
-        let updatedProds;
-        if (existingIdx >= 0) {
-          updatedProds = currentProds.map((p, idx) =>
-            idx === existingIdx
-              ? {
-                  ...p,
-                  status: effectiveStatus,
-                  manualOverride: true,
-                  ...(stepIndex !== null && stepIndex !== undefined ? { stepIndex } : {}),
-                  ...(linkedCatalogId ? { householdItemId: linkedCatalogId } : {})
-                }
-              : p
-          );
-        } else {
-          updatedProds = [...currentProds, newProd].filter(Boolean);
-        }
-
-        // Keep step text clean! When attaching to a specific numbered step (stepIndex !== null),
-        // store stepIndex on the product instead of corrupting the end of another step's text.
         return {
           ...item,
-          products: updatedProds
+          products: [...remainingProds, mergedProd].filter(Boolean)
         };
       });
-      persistJsonSafely('aura-schedule', nextList);
-      return nextList;
+      const cleanList = sanitizeScheduleList(nextList);
+      persistJsonSafely('aura-schedule', cleanList);
+      return cleanList;
     });
 
     const statusBadgeText = {
@@ -1147,6 +1172,52 @@ export default function ScheduleModule({
     return nodes;
   };
 
+  // Match an unplaced product (without explicit stepIndex) to the numbered step that clearly references it
+  const findBestStepIndexForProduct = (prod, steps = []) => {
+    if (!prod || !prod.name || !Array.isArray(steps) || steps.length === 0) return null;
+    const stopWords = new Set([
+      'para', 'con', 'del', 'las', 'los', 'una', 'uno', 'por', 'solo', 'en', 'de', 'el', 'la',
+      'facial', 'corporal', 'uso', 'dia', 'noche', 'manana', 'tarde', 'suave', 'gentil', 'frio', 'fria'
+    ]);
+    const prodTokens = Array.from(new Set(
+      normalizeProductText(prod.name)
+        .split(' ')
+        .filter(w => w.length >= 3 && !stopWords.has(w))
+    ));
+    if (prodTokens.length === 0) return null;
+
+    let bestStepIdx = null;
+    let bestScore = 0;
+
+    steps.forEach((step) => {
+      const stepNorm = normalizeProductText(step.text || '');
+      if (!stepNorm) return;
+      const stepTokens = new Set(stepNorm.split(' ').filter(w => w.length >= 3));
+      let score = 0;
+      let matchedDistinctive = 0;
+
+      prodTokens.forEach(tok => {
+        if (stepTokens.has(tok) || (tok.length >= 5 && stepNorm.includes(tok))) {
+          score += tok.length >= 5 ? 2 : 1;
+          if (tok.length >= 5) matchedDistinctive += 1;
+        }
+      });
+
+      // Bonus for strong contextual pairs (e.g. "hielo" + "rodillo" in Skin Icing step)
+      if (prodTokens.includes('rodillo') && (stepNorm.includes('skin icing') || stepNorm.includes('hielo') || stepNorm.includes('rodillo frio'))) {
+        score += 4;
+      }
+
+      // Require at least 2 points (e.g., 1 distinctive >=5 char token like "rodillo"/"cafeina"/"almendras" or 2 shorter tokens)
+      if (score >= 2 && (matchedDistinctive >= 1 || score >= 3) && score > bestScore) {
+        bestScore = score;
+        bestStepIdx = step.index;
+      }
+    });
+
+    return bestStepIdx;
+  };
+
   const renderDescriptionWithInlineProducts = (item) => {
     const rawDesc = String(item?.desc || '');
     const itemProducts = Array.isArray(item?.products) ? item.products.filter(p => p && p.name) : [];
@@ -1158,23 +1229,36 @@ export default function ScheduleModule({
 
     const parsed = parseDescriptionIntoSteps(rawDesc);
     if (parsed && Array.isArray(parsed.steps) && parsed.steps.length >= 2) {
+      const totalSteps = parsed.steps.length;
       const introNodes = parsed.intro
-        ? renderTextSegmentWithProducts(item, parsed.intro, itemProducts, matchedProdIds, `${item.id}-intro`)
+        ? renderTextSegmentWithProducts(
+            item,
+            parsed.intro,
+            itemProducts.filter(p => p.stepIndex === undefined || p.stepIndex === null),
+            matchedProdIds,
+            `${item.id}-intro`
+          )
         : null;
 
-      const renderedSteps = parsed.steps.map(step => {
+      // Pass 1: Render verbatim inline product mentions per step (respecting explicit stepIndex so another step never steals it)
+      const stepDrafts = parsed.steps.map(step => {
+        const eligibleForInline = itemProducts.filter(p =>
+          p.stepIndex === undefined || p.stepIndex === null || p.stepIndex === step.index
+        );
         const stepNodes = renderTextSegmentWithProducts(
           item,
           step.text,
-          itemProducts,
+          eligibleForInline,
           matchedProdIds,
           `${item.id}-step-${step.index}`
         );
+
         // Products explicitly attached to this step that weren't already rendered inline in this step's text
         const attachedHere = itemProducts.filter(
-          p => p.stepIndex === step.index && !matchedProdIds.has(p.id)
+          p => p.stepIndex !== undefined && p.stepIndex !== null && Math.min(p.stepIndex, totalSteps - 1) === step.index && !matchedProdIds.has(p.id)
         );
         attachedHere.forEach(p => matchedProdIds.add(p.id));
+
         return {
           ...step,
           nodes: stepNodes,
@@ -1182,9 +1266,20 @@ export default function ScheduleModule({
         };
       });
 
+      // Pass 2: For any legacy/unmatched products WITHOUT explicit stepIndex, auto-place into their clearly matching step
+      const remainingBeforeAuto = itemProducts.filter(p => !matchedProdIds.has(p.id));
+      remainingBeforeAuto.forEach(prod => {
+        if (prod.stepIndex !== undefined && prod.stepIndex !== null) return;
+        const autoStepIdx = findBestStepIndexForProduct(prod, parsed.steps);
+        if (autoStepIdx !== null && stepDrafts[autoStepIdx]) {
+          stepDrafts[autoStepIdx].attachedProducts.push(prod);
+          matchedProdIds.add(prod.id);
+        }
+      });
+
       const unmatchedProducts = itemProducts.filter(p => !matchedProdIds.has(p.id));
       return {
-        parsedSteps: { introNodes, steps: renderedSteps },
+        parsedSteps: { introNodes, steps: stepDrafts },
         inlineNodes: null,
         unmatchedProducts
       };
@@ -2530,9 +2625,30 @@ export default function ScheduleModule({
 
                                         {/* Extra products not literally inside desc + Block-level Catalog-aware "+ Producto" */}
                                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                                          {unmatchedProducts.map((prod) =>
-                                            renderInlineProductBadge(item, prod, prod.name, `${item.id}-extra-${prod.id}`)
-                                          )}
+                                          {unmatchedProducts.map((prod) => (
+                                            <span key={`${item.id}-extra-wrap-${prod.id}`} className="inline-flex items-center gap-0.5">
+                                              {renderInlineProductBadge(item, prod, prod.name, `${item.id}-extra-${prod.id}`)}
+                                              {parsedSteps && parsedSteps.steps.length >= 2 && (
+                                                <select
+                                                  value=""
+                                                  onChange={(e) => {
+                                                    if (e.target.value !== '') {
+                                                      handleAssignProductToStep(item.id, prod, Number(e.target.value));
+                                                    }
+                                                  }}
+                                                  title={`Mover "${prod.name}" a un paso específico`}
+                                                  className="bg-[#171a24] border border-slate-700 hover:border-[#e0a96d]/50 rounded px-1 py-0.5 text-[9px] font-bold text-slate-300 hover:text-[#e0a96d] cursor-pointer focus:outline-none"
+                                                >
+                                                  <option value="">↳ Paso</option>
+                                                  {parsedSteps.steps.map(st => (
+                                                    <option key={st.index} value={st.index}>
+                                                      Paso {st.stepNumber}
+                                                    </option>
+                                                  ))}
+                                                </select>
+                                              )}
+                                            </span>
+                                          ))}
 
                                           {!isBlockAdderOpen && (
                                             <button
