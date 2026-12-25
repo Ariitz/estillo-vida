@@ -25,7 +25,17 @@ import {
   X
 } from 'lucide-react';
 import { parseRoutineWithCopilot, compressImage, analyzeProductImage } from '../utils/geminiService';
-import { sanitizeHouseholdItem, sanitizeSelfCareItem, sanitizePetTip, defaultBiomechanicalTips, extractRoutineProductsFromText, sanitizeRoutineProduct } from '../utils/sanitizers';
+import {
+  sanitizeHouseholdItem,
+  sanitizeHouseholdList,
+  sanitizeScheduleList,
+  sanitizeSelfCareItem,
+  sanitizePetTip,
+  defaultBiomechanicalTips,
+  extractRoutineProductsFromText,
+  sanitizeRoutineProduct,
+  areSameRoutineProduct
+} from '../utils/sanitizers';
 import { getLocalDateString } from '../utils/dateUtils';
 
 export default function CopilotModule({
@@ -123,7 +133,8 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
 
   const [inputPrompt, setInputPrompt] = useState('');
   const [newProductQuickInput, setNewProductQuickInput] = useState('');
-  const [newProductOwnedState, setNewProductOwnedState] = useState('owned'); // 'owned' | 'to_buy'
+  const [newProductOwnedState, setNewProductOwnedState] = useState('to_try'); // 'owned' | 'to_buy' | 'to_try' | 'never'
+  const [scheduleActionDrafts, setScheduleActionDrafts] = useState({}); // { [cardKey]: { targetBlockId, stepIndex, productStatuses } }
   const [isProcessing, setIsProcessing] = useState(false);
   const [conflictModal, setConflictModal] = useState(null);
   const messagesEndRef = useRef(null);
@@ -255,7 +266,13 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
 
       setIsProcessing(false);
       const productLabel = detectedName || 'Crema Corporal Nivea Nutritiva';
-      const prefix = newProductOwnedState === 'owned' ? 'Subí la foto de este producto que tengo' : 'Subí la foto de este producto por comprar';
+      const prefixMap = {
+        owned: 'Subí la foto de este producto que ya tengo',
+        to_buy: 'Subí la foto de este producto por comprar',
+        to_try: 'Subí la foto de este producto por probar',
+        never: 'Subí la foto de este producto que no quiero usar'
+      };
+      const prefix = prefixMap[newProductOwnedState] || prefixMap.to_try;
       const extraContext = detectedNotes ? ` (${detectedNotes})` : '';
       const promptToSend = `${prefix}: "${productLabel}"${extraContext}. ¿Cómo lo agrego a mi rutina diaria? Si ya tengo otro producto con la misma función, dime si debo esperar a que se termine el actual para usar este o si conviene alternarlos, y dime en este momento cuál es mejor para conservar y volver a comprar la próxima vez.`;
       setNewProductQuickInput('');
@@ -398,48 +415,374 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
     showToast('success', 'Temporizadores Listos', `Se procesaron ${finalTimersToAdd.length + itemsToReplace.length} temporizadores.`);
   };
 
+  const persistJsonSafely = (key, data) => {
+    try {
+      localStorage.setItem(key, JSON.stringify(data));
+      localStorage.setItem('aura-last-updated', Date.now().toString());
+    } catch (e) {
+      console.warn(`Could not persist ${key}:`, e);
+    }
+  };
+
+  const normalizeCopilotText = (str = '') =>
+    String(str || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const normalizeRoutineStatusValue = (rawStatus) => {
+    const s = String(rawStatus || '').toLowerCase().trim();
+    if (s === 'avoid' || s === 'never' || s === 'no') return 'never';
+    if (s === 'to_buy' || s === 'need_to_buy' || s === 'running_low') return 'to_buy';
+    if (s === 'to_try' || s === 'maybe') return 'to_try';
+    return 'owned';
+  };
+
+  const ROUTINE_STATUS_TO_VERDICT = {
+    owned: 'yes',
+    to_buy: 'need_to_buy',
+    to_try: 'maybe',
+    never: 'no'
+  };
+
+  const inferCopilotCatalogCategory = (prodName = '', contextText = '') => {
+    const ctx = normalizeCopilotText(`${prodName} ${contextText}`);
+    if (/cabello|pelo|capilar|shampoo|acondicionador|puntas|frizz|termoprotector|aceite.*almendras/i.test(ctx)) return 'Cabello';
+    if (/hilo dental|pasta dental|enjuague bucal|desodorante|perspirex|jabon|higiene|corporal/i.test(ctx)) return 'Higiene';
+    if (/vitamina|magnesio|omega|colageno|biotina|suplemento|proteina|creatina/i.test(ctx)) return 'Suplementos';
+    if (/perr|mona|mascota/i.test(ctx)) return 'Mascota';
+    return 'Skincare';
+  };
+
+  const parseNumberedSteps = (rawDesc = '') => {
+    const text = String(rawDesc || '').trim();
+    if (!text) return [];
+    const markerRegex = /(?:^|\n|\s)(\d{1,2})\.\s+(?=\S)/g;
+    const markers = [];
+    let m;
+    while ((m = markerRegex.exec(text)) !== null) {
+      const num = parseInt(m[1], 10);
+      const matchStart = m.index + (m[0].startsWith(m[1]) ? 0 : 1);
+      markers.push({ num, start: matchStart, contentStart: m.index + m[0].length });
+    }
+    const seqMarkers = [];
+    let expected = 1;
+    for (const mk of markers) {
+      if (mk.num === expected) {
+        seqMarkers.push(mk);
+        expected += 1;
+      }
+    }
+    if (seqMarkers.length < 2) return [];
+    return seqMarkers.map((curr, i) => {
+      const next = seqMarkers[i + 1];
+      return {
+        index: i,
+        stepNumber: curr.num,
+        text: text.slice(curr.contentStart, next ? next.start : text.length).trim()
+      };
+    });
+  };
+
+  const findBestMatchingScheduleBlock = (schAction, prodNames = []) => {
+    const safeSched = sanitizeScheduleList(schedule);
+    if (safeSched.length === 0) return null;
+
+    const hintText = normalizeCopilotText(`${schAction?.title || ''} ${schAction?.desc || ''} ${prodNames.join(' ')}`);
+    const isHair = /cabello|pelo|capilar|puntas|frizz|termoprotector|shampoo|acondicionador/i.test(hintText);
+    const isNight = /noche|nocturn|retinol|pm|dormir|concha nacar/i.test(hintText) || String(schAction?.time || '').includes('PM');
+
+    // 1. Direct conflict/title match
+    if (schAction?.title) {
+      const byTitle = findItemConflict(schAction.title, safeSched, 'title');
+      if (byTitle) return byTitle;
+    }
+
+    // 2. Hair product -> prefer block that explicitly mentions "cabello" in its steps or morning routine
+    if (isHair) {
+      const withHairStep = safeSched.find(s => /cabello|puntas|frizz/i.test(`${s.title || ''} ${s.desc || ''}`));
+      if (withHairStep) return withHairStep;
+    }
+
+    // 3. Match by time
+    if (schAction?.time) {
+      const byTime = safeSched.find(s => String(s.time || '').trim().toLowerCase() === String(schAction.time).trim().toLowerCase());
+      if (byTime) return byTime;
+    }
+
+    // 4. Match by morning/night skincare block
+    if (isNight) {
+      const nightBlock = safeSched.find(s => s.category === 'night' && /skin|rostro|noche|facial/i.test(`${s.title} ${s.desc}`));
+      if (nightBlock) return nightBlock;
+    } else {
+      const morningBlock = safeSched.find(s => s.category === 'morning' && /skin|rostro|facial|ma[nñ]ana|ducha/i.test(`${s.title} ${s.desc}`));
+      if (morningBlock) return morningBlock;
+    }
+
+    return safeSched[0] || null;
+  };
+
+  const findBestStepInBlock = (block, prodNames = [], descHint = '') => {
+    if (!block) return null;
+    const steps = parseNumberedSteps(block.desc || '');
+    if (steps.length < 2) return null;
+
+    const query = normalizeCopilotText(`${prodNames.join(' ')} ${descHint}`);
+    if (/cabello|pelo|capilar|puntas|frizz|termoprotector|shampoo|acondicionador/i.test(query)) {
+      const hairStep = steps.find(st => /cabello|pelo|puntas|frizz|cepillo/i.test(normalizeCopilotText(st.text)));
+      if (hairStep) return hairStep.index;
+    }
+    if (/protector\s+solar|bloqueador|fps|spf/i.test(query) && !/cabello|pelo|capilar/i.test(query)) {
+      const spfStep = steps.find(st => /protector|fps|sella|protege/i.test(normalizeCopilotText(st.text)));
+      if (spfStep) return spfStep.index;
+    }
+    if (/ojos|ojeras|cafeina|contorno/i.test(query)) {
+      const eyeStep = steps.find(st => /ojos|ojeras|contorno|cafeina/i.test(normalizeCopilotText(st.text)));
+      if (eyeStep) return eyeStep.index;
+    }
+    if (/limpiador|lavar|jabon|espuma|micelar/i.test(query)) {
+      const cleanStep = steps.find(st => /lava|limpia|limpiador|rostro/i.test(normalizeCopilotText(st.text)));
+      if (cleanStep) return cleanStep.index;
+    }
+    if (/rodillo|hielo|icing|frio|gua sha/i.test(query)) {
+      const iceStep = steps.find(st => /icing|hielo|rodillo|drenar/i.test(normalizeCopilotText(st.text)));
+      if (iceStep) return iceStep.index;
+    }
+    return null;
+  };
+
+  const syncProductsIntoCatalog = (prodsList = [], routineTitle = '') => {
+    const idByNormName = {};
+    if (!setHouseholdItems || !Array.isArray(prodsList) || prodsList.length === 0) return idByNormName;
+
+    const currentCatalog = sanitizeHouseholdList(householdItems);
+    const updatedCatalog = [...currentCatalog];
+
+    prodsList.forEach(p => {
+      if (!p || !p.name) return;
+      const cleanName = String(p.name).trim();
+      const normName = normalizeCopilotText(cleanName);
+      if (!normName) return;
+      const normStatus = normalizeRoutineStatusValue(p.status);
+      const mappedVerdict = ROUTINE_STATUS_TO_VERDICT[normStatus] || 'yes';
+
+      const existingIdx = updatedCatalog.findIndex(
+        h => h && normalizeCopilotText(h.name) === normName
+      );
+      if (existingIdx >= 0) {
+        updatedCatalog[existingIdx] = {
+          ...updatedCatalog[existingIdx],
+          repurchaseVerdict: mappedVerdict
+        };
+        idByNormName[normName] = updatedCatalog[existingIdx].id;
+      } else {
+        const newItem = sanitizeHouseholdItem({
+          id: 'item-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
+          name: cleanName,
+          category: p.category || inferCopilotCatalogCategory(cleanName, routineTitle),
+          stores: [],
+          pendingStores: [],
+          subproducts: [],
+          favoriteVariety: '',
+          varietyOpinions: {},
+          preferredStore: '',
+          repurchaseVerdict: mappedVerdict,
+          notes: p.notes || `Agregado desde AURA Copilot (${routineTitle || 'Rutina Diaria'}).`
+        });
+        if (newItem) {
+          updatedCatalog.unshift(newItem);
+          idByNormName[normName] = newItem.id;
+        }
+      }
+    });
+
+    setHouseholdItems(updatedCatalog);
+    persistJsonSafely('aura-household', updatedCatalog);
+    return idByNormName;
+  };
+
   const executeApplySchedule = (msgId, finalScheduleToAdd, itemsToReplace = []) => {
+    // Sync all products from added/merged blocks into the Catalog (householdItems) immediately
+    const allProdsToSync = [
+      ...itemsToReplace.flatMap(r => Array.isArray(r.updatedItem?.products) ? r.updatedItem.products : []),
+      ...finalScheduleToAdd.flatMap(a => Array.isArray(a?.products) ? a.products : [])
+    ];
+    const catalogIdsMap = syncProductsIntoCatalog(allProdsToSync, itemsToReplace[0]?.updatedItem?.title || finalScheduleToAdd[0]?.title || '');
+
     setSchedule(prev => {
-      let list = Array.isArray(prev) ? [...prev] : [];
-      itemsToReplace.forEach(({ existingId, updatedItem }) => {
+      let list = sanitizeScheduleList(prev);
+      itemsToReplace.forEach(({ existingId, updatedItem, preserveExistingDesc = false }) => {
+        const targetIdStr = String(existingId);
         list = list.map(s => {
-          if (!s || s.id !== existingId) return s;
+          if (!s || String(s.id) !== targetIdStr) return s;
           const baseProds = Array.isArray(s.products)
             ? [...s.products]
             : extractRoutineProductsFromText(s.desc, s.title);
           const incomingProds = Array.isArray(updatedItem.products) ? updatedItem.products : [];
+
           incomingProds.forEach(inc => {
             if (!inc || !inc.name) return;
-            const normInc = inc.name.toLowerCase().trim();
-            const existingIdx = baseProds.findIndex(bp => bp.name.toLowerCase().trim() === normInc);
+            const normInc = normalizeCopilotText(inc.name);
+            const normStatus = normalizeRoutineStatusValue(inc.status);
+            const linkedHId = inc.householdItemId || catalogIdsMap[normInc] || '';
+            const hasStep = inc.stepIndex !== undefined && inc.stepIndex !== null && Number.isFinite(Number(inc.stepIndex));
+            const resolvedStepIdx = hasStep ? Math.max(0, Math.floor(Number(inc.stepIndex))) : undefined;
+
+            const existingIdx = baseProds.findIndex(
+              bp => bp && (normalizeCopilotText(bp.name) === normInc || areSameRoutineProduct(bp.name, inc.name))
+            );
             if (existingIdx >= 0) {
-              baseProds[existingIdx] = { ...baseProds[existingIdx], status: inc.status || 'owned', manualOverride: true };
+              baseProds[existingIdx] = sanitizeRoutineProduct({
+                ...baseProds[existingIdx],
+                name: inc.name.length >= baseProds[existingIdx].name.length ? inc.name : baseProds[existingIdx].name,
+                status: normStatus,
+                manualOverride: true,
+                ...(resolvedStepIdx !== undefined ? { stepIndex: resolvedStepIdx } : {}),
+                ...(linkedHId ? { householdItemId: linkedHId } : {})
+              });
             } else {
-              baseProds.push(sanitizeRoutineProduct({ ...inc, manualOverride: true }, baseProds.length));
+              baseProds.push(
+                sanitizeRoutineProduct({
+                  ...inc,
+                  status: normStatus,
+                  manualOverride: true,
+                  ...(resolvedStepIdx !== undefined ? { stepIndex: resolvedStepIdx } : {}),
+                  ...(linkedHId ? { householdItemId: linkedHId } : {})
+                }, baseProds.length)
+              );
             }
           });
 
+          // Preserve numbered steps in existing s.desc so Copilot never wipes out the user's detailed step-by-step routine!
+          const existingHasSteps = parseNumberedSteps(s.desc || '').length >= 2;
+          const nextDesc = (preserveExistingDesc || existingHasSteps)
+            ? (s.desc || updatedItem.desc || '')
+            : (updatedItem.desc || s.desc);
+
           return {
             ...s,
-            time: updatedItem.time || s.time,
-            title: updatedItem.title || s.title,
-            desc: updatedItem.desc || s.desc,
+            time: preserveExistingDesc ? s.time : (updatedItem.time || s.time),
+            title: preserveExistingDesc ? s.title : (updatedItem.title || s.title),
+            desc: nextDesc,
             tag: updatedItem.tag || s.tag,
-            routineStatus: updatedItem.routineStatus || s.routineStatus || 'active',
+            routineStatus: preserveExistingDesc ? (s.routineStatus || 'active') : (updatedItem.routineStatus || s.routineStatus || 'active'),
             products: baseProds.filter(Boolean),
             isRoutine: updatedItem.isRoutine !== undefined ? updatedItem.isRoutine : s.isRoutine
           };
         });
       });
-      return [...list, ...finalScheduleToAdd];
+
+      const enrichedNewBlocks = finalScheduleToAdd.map(blk => ({
+        ...blk,
+        products: (Array.isArray(blk.products) ? blk.products : []).map((p, idx) => {
+          const linkedHId = p.householdItemId || catalogIdsMap[normalizeCopilotText(p.name)] || '';
+          return sanitizeRoutineProduct({
+            ...p,
+            status: normalizeRoutineStatusValue(p.status),
+            manualOverride: true,
+            ...(linkedHId ? { householdItemId: linkedHId } : {})
+          }, idx);
+        }).filter(Boolean)
+      }));
+
+      const finalCleanList = sanitizeScheduleList([...list, ...enrichedNewBlocks]);
+      persistJsonSafely('aura-schedule', finalCleanList);
+      return finalCleanList;
     });
 
     setMessages(prev => (Array.isArray(prev) ? prev : []).map(m => m.id === msgId ? {
       ...m,
-      executedActions: { ...(m.executedActions || {}), schedule: true }
+      executedActions: { ...(m.executedActions || {}), schedule: true, products: true }
     } : m));
 
-    showToast('success', 'Horario Actualizado', `Se integraron ${finalScheduleToAdd.length + itemsToReplace.length} bloques/productos en tu Rutina Diaria.`);
+    showToast(
+      'success',
+      '✅ Rutina y Catálogo Actualizados',
+      `Se integraron los productos en tu Rutina Diaria y se guardaron con su estado en tu Catálogo.`
+    );
+  };
+
+  // Interactive integration directly from the Copilot Schedule/Product card (respects user-chosen block, step & status!)
+  const handleIntegrateInteractiveSchedule = (msgId, effectiveScheduleList = []) => {
+    if (!Array.isArray(effectiveScheduleList) || effectiveScheduleList.length === 0) return;
+
+    const safeSched = sanitizeScheduleList(schedule);
+    const itemsToReplace = [];
+    const newBlocksToAdd = [];
+
+    effectiveScheduleList.forEach((sch, schIdx) => {
+      const cardKey = `${msgId}-${schIdx}`;
+      const draft = scheduleActionDrafts[cardKey] || {};
+      const rawProducts = Array.isArray(sch.resolvedProducts) ? sch.resolvedProducts : [];
+
+      const autoBlock = findBestMatchingScheduleBlock(sch, rawProducts.map(p => p.name));
+      const targetBlockId = draft.targetBlockId !== undefined
+        ? draft.targetBlockId
+        : (autoBlock ? String(autoBlock.id) : '__new__');
+
+      const selectedExistingBlock = targetBlockId !== '__new__'
+        ? safeSched.find(s => String(s.id) === String(targetBlockId))
+        : null;
+
+      const autoStep = selectedExistingBlock
+        ? findBestStepInBlock(selectedExistingBlock, rawProducts.map(p => p.name), sch.desc || '')
+        : null;
+
+      const chosenStepIndex = draft.stepIndex !== undefined
+        ? (draft.stepIndex === '' || draft.stepIndex === null ? null : Number(draft.stepIndex))
+        : autoStep;
+
+      const finalProducts = rawProducts.map((pt, pIdx) => {
+        const pKey = normalizeCopilotText(pt.name) || `p-${pIdx}`;
+        const chosenStatus = draft.productStatuses?.[pKey] || normalizeRoutineStatusValue(pt.status);
+        return sanitizeRoutineProduct({
+          id: 'rp-' + Date.now() + '-' + schIdx + '-' + pIdx,
+          name: pt.name,
+          status: chosenStatus,
+          manualOverride: true,
+          ...(selectedExistingBlock && chosenStepIndex !== null && Number.isFinite(chosenStepIndex)
+            ? { stepIndex: chosenStepIndex }
+            : {})
+        }, pIdx);
+      }).filter(Boolean);
+
+      if (selectedExistingBlock) {
+        itemsToReplace.push({
+          existingId: selectedExistingBlock.id,
+          preserveExistingDesc: true,
+          updatedItem: {
+            ...sch,
+            title: selectedExistingBlock.title,
+            time: selectedExistingBlock.time,
+            products: finalProducts
+          }
+        });
+      } else {
+        const timeStr = typeof sch.time === 'string' && sch.time.trim() ? sch.time : '08:00 AM';
+        let cat = 'morning';
+        if (timeStr.includes('PM')) {
+          const hour = parseInt(timeStr.split(':')[0], 10) || 12;
+          cat = (hour < 6 || hour === 12) ? 'afternoon' : 'night';
+        }
+        newBlocksToAdd.push({
+          id: 'sch-' + Date.now() + '-' + schIdx + '-' + Math.random().toString(36).substr(2, 4),
+          time: timeStr,
+          title: sch.title || 'Bloque de Rutina',
+          desc: sch.desc || `Integrar: ${finalProducts.map(p => p.name).join(', ')}.`,
+          category: sch.category || cat,
+          completed: false,
+          tag: sch.tag || 'beauty',
+          routineStatus: finalProducts.every(p => p.status === 'owned') ? 'active' : 'idea',
+          products: finalProducts,
+          isRoutine: true
+        });
+      }
+    });
+
+    executeApplySchedule(msgId, newBlocksToAdd, itemsToReplace);
   };
 
   const handleAddPetGuide = (msgId, petGuideTips) => {
@@ -821,13 +1164,22 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
             if (sanitized) list.push(sanitized);
           }
         });
+        persistJsonSafely('aura-household', list);
         return list;
       });
     }
 
-    // 2. Also apply the schedule block update directly (with wait or alternate note)
+    // 2. Also apply the schedule block update directly (preserving numbered steps & chosen statuses)
     if (Array.isArray(scheduleActions) && scheduleActions.length > 0) {
-      handleAddScheduleBlock(msgId, scheduleActions);
+      const preparedForInteractive = scheduleActions.map(sch => ({
+        ...sch,
+        resolvedProducts: Array.isArray(sch.productsToAdd) && sch.productsToAdd.length > 0
+          ? sch.productsToAdd
+          : (Array.isArray(productActions) && productActions.length > 0
+              ? productActions.map(p => ({ name: p.name, status: normalizeRoutineStatusValue(p.repurchaseVerdict || 'to_try') }))
+              : extractRoutineProductsFromText(sch.desc || '', sch.title || ''))
+      }));
+      handleIntegrateInteractiveSchedule(msgId, preparedForInteractive);
     }
 
     setMessages(prev => (Array.isArray(prev) ? prev : []).map(m => m.id === msgId ? {
@@ -1073,12 +1425,18 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
             onKeyDown={(e) => {
               if (e.key === 'Enter' && newProductQuickInput.trim()) {
                 e.preventDefault();
-                const prefix = newProductOwnedState === 'owned' ? 'Compré o tengo este producto' : 'Quiero agregar como idea por comprar este producto';
+                const prefixMap = {
+                  owned: 'Compré o ya tengo este producto',
+                  to_buy: 'Quiero agregar como por comprar este producto',
+                  to_try: 'Quiero agregar como por probar este producto',
+                  never: 'Quiero registrar como no usar este producto'
+                };
+                const prefix = prefixMap[newProductOwnedState] || prefixMap.to_try;
                 handleSendMessage(`${prefix}: "${newProductQuickInput.trim()}". ¿Cómo, a qué hora y en qué paso de mi rutina diaria me recomiendas agregarlo? Si ya tengo otro con la misma función, dime si debo esperar a terminar el actual o si conviene alternarlos, y cuál es mejor para conservar y volver a comprar la próxima vez.`);
                 setNewProductQuickInput('');
               }
             }}
-            placeholder="Ej. Nivea Crema Corporal, Terssura y Nivea, Shampoo..."
+            placeholder="Ej. Protector solar para cabello, Nivea, Shampoo..."
             className="flex-1 lg:w-60 bg-[#0b0c10] border border-[#e0a96d]/25 rounded-xl py-1.5 px-3 text-xs text-slate-100 focus:outline-none focus:border-[#e0a96d]"
           />
           <select
@@ -1087,14 +1445,22 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
             className="bg-[#0b0c10] border border-[#e0a96d]/25 rounded-xl py-1.5 px-2.5 text-[11px] text-slate-200 cursor-pointer"
           >
             <option value="owned">✅ Ya lo tengo</option>
-            <option value="to_buy">🛒 Idea / Por comprar</option>
+            <option value="to_buy">🛒 Por comprar</option>
+            <option value="to_try">🧪 Por probar</option>
+            <option value="never">🚫 No usar</option>
           </select>
           <button
             type="button"
             disabled={!newProductQuickInput.trim() || isProcessing}
             onClick={() => {
               if (!newProductQuickInput.trim()) return;
-              const prefix = newProductOwnedState === 'owned' ? 'Compré o tengo este producto' : 'Quiero agregar como idea por comprar este producto';
+              const prefixMap = {
+                owned: 'Compré o ya tengo este producto',
+                to_buy: 'Quiero agregar como por comprar este producto',
+                to_try: 'Quiero agregar como por probar este producto',
+                never: 'Quiero registrar como no usar este producto'
+              };
+              const prefix = prefixMap[newProductOwnedState] || prefixMap.to_try;
               handleSendMessage(`${prefix}: "${newProductQuickInput.trim()}". ¿Cómo, a qué hora y en qué paso de mi rutina diaria me recomiendas agregarlo? Si ya tengo otro con la misma función, dime si debo esperar a terminar el actual o si conviene alternarlos, y cuál es mejor para conservar y volver a comprar la próxima vez.`);
               setNewProductQuickInput('');
             }}
@@ -1435,66 +1801,253 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
                         </div>
                       )}
 
-                      {/* 4. Schedule Blocks */}
-                      {hasSchedule && (
-                        <div className="bg-[#0b0c10] border border-emerald-500/20 p-3.5 rounded-xl space-y-2">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-bold text-emerald-400 text-xs flex items-center gap-1.5">
-                              <CheckCircle2 className="w-4 h-4" />
-                              Horario Diario ({msg.actions.schedule.length} {msg.actions.schedule.length === 1 ? 'Paso de Rutina' : 'Bloques'})
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                disabled={msg.executedActions?.schedule}
-                                onClick={() => handleAddScheduleBlock(msg.id, msg.actions.schedule)}
-                                className={`text-[11px] font-bold py-1 px-3 rounded-lg flex items-center gap-1 cursor-pointer transition-all ${
-                                  msg.executedActions?.schedule
-                                    ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
-                                    : 'btn-rose-gold shadow-sm'
-                                }`}
-                              >
-                                {msg.executedActions?.schedule ? (
-                                  <>
-                                    <Check className="w-3 h-3" />
-                                    <span>Integrado en mi Rutina</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Plus className="w-3 h-3" />
-                                    <span>Integrar a mi Rutina Diaria</span>
-                                  </>
-                                )}
-                              </button>
-                              {msg.executedActions?.schedule && setActiveModule && (
+                      {/* 4. Interactive Schedule & Product Status Integrator (always shown if schedule OR products exist!) */}
+                      {(() => {
+                        const rawScheduleArr = Array.isArray(msg.actions?.schedule) ? msg.actions.schedule : [];
+                        const rawProductsArr = Array.isArray(msg.actions?.products) ? msg.actions.products : [];
+                        const baseScheduleList = rawScheduleArr.length > 0
+                          ? rawScheduleArr
+                          : (rawProductsArr.length > 0 && msg.id !== 'msg-welcome'
+                              ? [{
+                                  time: '06:30 AM',
+                                  title: 'Rutina Diaria',
+                                  desc: `Integrar ${rawProductsArr.map(p => p.name).filter(Boolean).join(', ')} en tu rutina.`,
+                                  productsToAdd: rawProductsArr.map(p => ({
+                                    name: p.name,
+                                    status: normalizeRoutineStatusValue(p.repurchaseVerdict || 'to_try')
+                                  }))
+                                }]
+                              : []);
+
+                        if (baseScheduleList.length === 0) return null;
+
+                        const safeSched = sanitizeScheduleList(schedule);
+                        const effectiveScheduleList = baseScheduleList.map((sch) => {
+                          let resolvedProds = Array.isArray(sch.productsToAdd) && sch.productsToAdd.length > 0
+                            ? sch.productsToAdd.filter(p => p && p.name).map(p => ({
+                                name: String(p.name).trim(),
+                                status: normalizeRoutineStatusValue(p.status)
+                              }))
+                            : [];
+                          if (resolvedProds.length === 0 && rawProductsArr.length > 0) {
+                            resolvedProds = rawProductsArr.filter(p => p && p.name).map(p => ({
+                              name: String(p.name).trim(),
+                              status: normalizeRoutineStatusValue(p.repurchaseVerdict || 'to_try')
+                            }));
+                          }
+                          if (resolvedProds.length === 0) {
+                            resolvedProds = extractRoutineProductsFromText(sch.desc || '', sch.title || '').map(p => ({
+                              name: p.name,
+                              status: normalizeRoutineStatusValue(p.status)
+                            }));
+                          }
+                          return { ...sch, resolvedProducts: resolvedProds };
+                        });
+
+                        const statusChoices = [
+                          { val: 'owned', icon: '✅', label: 'Lo tengo', activeCls: 'bg-emerald-500/25 text-emerald-200 border-emerald-400/60' },
+                          { val: 'to_buy', icon: '🛒', label: 'Por comprar', activeCls: 'bg-amber-500/25 text-amber-200 border-amber-400/60' },
+                          { val: 'to_try', icon: '🧪', label: 'Por probar', activeCls: 'bg-violet-500/25 text-violet-200 border-violet-400/60' },
+                          { val: 'never', icon: '🚫', label: 'No usar', activeCls: 'bg-rose-500/25 text-rose-200 border-rose-400/60' }
+                        ];
+
+                        return (
+                          <div className="bg-[#0b0c10] border border-emerald-500/25 p-3.5 rounded-xl space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-bold text-emerald-400 text-xs flex items-center gap-1.5">
+                                <CheckCircle2 className="w-4 h-4" />
+                                <span>Integrar a tu Rutina Diaria y Catálogo ({effectiveScheduleList.length})</span>
+                              </span>
+                              <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => setActiveModule('schedule')}
-                                  className="text-[11px] font-bold py-1 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer transition-all"
+                                  onClick={() => handleIntegrateInteractiveSchedule(msg.id, effectiveScheduleList)}
+                                  className={`text-[11px] font-bold py-1.5 px-3 rounded-lg flex items-center gap-1 cursor-pointer transition-all ${
+                                    msg.executedActions?.schedule
+                                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/40'
+                                      : 'btn-rose-gold shadow-sm'
+                                  }`}
                                 >
-                                  <span>Ver Rutina</span>
-                                  <ChevronRight className="w-3 h-3" />
+                                  {msg.executedActions?.schedule ? (
+                                    <>
+                                      <Check className="w-3 h-3" />
+                                      <span>Integrado (Actualizar)</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Plus className="w-3 h-3" />
+                                      <span>Integrar a mi Rutina y Catálogo</span>
+                                    </>
+                                  )}
                                 </button>
-                              )}
+                                {msg.executedActions?.schedule && setActiveModule && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveModule('schedule')}
+                                    className="text-[11px] font-bold py-1.5 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer transition-all"
+                                  >
+                                    <span>Ver Rutina</span>
+                                    <ChevronRight className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="space-y-2.5">
+                              {effectiveScheduleList.map((sch, schIdx) => {
+                                const cardKey = `${msg.id}-${schIdx}`;
+                                const draft = scheduleActionDrafts[cardKey] || {};
+                                const autoBlock = findBestMatchingScheduleBlock(sch, sch.resolvedProducts.map(p => p.name));
+                                const targetBlockId = draft.targetBlockId !== undefined
+                                  ? draft.targetBlockId
+                                  : (autoBlock ? String(autoBlock.id) : '__new__');
+                                const selectedBlock = targetBlockId !== '__new__'
+                                  ? safeSched.find(s => String(s.id) === String(targetBlockId))
+                                  : null;
+                                const blockSteps = selectedBlock ? parseNumberedSteps(selectedBlock.desc || '') : [];
+                                const autoStep = selectedBlock
+                                  ? findBestStepInBlock(selectedBlock, sch.resolvedProducts.map(p => p.name), sch.desc || '')
+                                  : null;
+                                const selectedStepVal = draft.stepIndex !== undefined
+                                  ? (draft.stepIndex === null ? '' : String(draft.stepIndex))
+                                  : (autoStep !== null ? String(autoStep) : '');
+
+                                return (
+                                  <div key={schIdx} className="bg-[#171a24] border border-slate-800 rounded-xl p-3 space-y-2.5">
+                                    {/* Target Routine Block + Optional Step Picker */}
+                                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                                      <div className={blockSteps.length >= 2 ? 'sm:col-span-7' : 'sm:col-span-12'}>
+                                        <label className="text-[9px] uppercase font-bold tracking-wider text-slate-400 block mb-1">
+                                          🎯 Bloque en tu Rutina Diaria:
+                                        </label>
+                                        <select
+                                          value={targetBlockId}
+                                          onChange={(e) => {
+                                            const nextId = e.target.value;
+                                            const nextBlk = nextId !== '__new__'
+                                              ? safeSched.find(s => String(s.id) === String(nextId))
+                                              : null;
+                                            const nextAutoStep = nextBlk
+                                              ? findBestStepInBlock(nextBlk, sch.resolvedProducts.map(p => p.name), sch.desc || '')
+                                              : null;
+                                            setScheduleActionDrafts(prev => ({
+                                              ...prev,
+                                              [cardKey]: {
+                                                ...prev[cardKey],
+                                                targetBlockId: nextId,
+                                                stepIndex: nextAutoStep
+                                              }
+                                            }));
+                                          }}
+                                          className="w-full bg-[#0b0c10] border border-[#e0a96d]/30 rounded-lg py-1.5 px-2 text-[11px] text-slate-100 font-semibold focus:outline-none focus:border-[#e0a96d] cursor-pointer"
+                                        >
+                                          {safeSched.map(s => (
+                                            <option key={s.id} value={String(s.id)}>
+                                              {s.time} — {s.title}
+                                            </option>
+                                          ))}
+                                          <option value="__new__">
+                                            ✨ Crear bloque nuevo ({sch.time || '08:00 AM'} — {sch.title})
+                                          </option>
+                                        </select>
+                                      </div>
+
+                                      {blockSteps.length >= 2 && (
+                                        <div className="sm:col-span-5">
+                                          <label className="text-[9px] uppercase font-bold tracking-wider text-slate-400 block mb-1">
+                                            ↳ Paso específico:
+                                          </label>
+                                          <select
+                                            value={selectedStepVal}
+                                            onChange={(e) => {
+                                              const val = e.target.value === '' ? null : Number(e.target.value);
+                                              setScheduleActionDrafts(prev => ({
+                                                ...prev,
+                                                [cardKey]: {
+                                                  ...prev[cardKey],
+                                                  targetBlockId,
+                                                  stepIndex: val
+                                                }
+                                              }));
+                                            }}
+                                            className="w-full bg-[#0b0c10] border border-emerald-500/35 rounded-lg py-1.5 px-2 text-[11px] text-emerald-200 font-semibold focus:outline-none focus:border-emerald-400 cursor-pointer"
+                                          >
+                                            {blockSteps.map(st => (
+                                              <option key={st.index} value={String(st.index)}>
+                                                Paso {st.stepNumber}: {st.text.slice(0, 32)}{st.text.length > 32 ? '…' : ''}
+                                              </option>
+                                            ))}
+                                            <option value="">General (al final del bloque)</option>
+                                          </select>
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    {/* Interactive Product Status Selector (4 options per product) */}
+                                    {sch.resolvedProducts.length > 0 && (
+                                      <div className="space-y-1.5">
+                                        <span className="text-[9px] uppercase font-bold tracking-wider text-slate-400 block">
+                                          🧴 Elige el estado con el que se guardará en tu Rutina y Catálogo:
+                                        </span>
+                                        {sch.resolvedProducts.map((pt, pIdx) => {
+                                          const pKey = normalizeCopilotText(pt.name) || `p-${pIdx}`;
+                                          const currentSt = draft.productStatuses?.[pKey] || normalizeRoutineStatusValue(pt.status);
+                                          return (
+                                            <div
+                                              key={pIdx}
+                                              className="bg-[#0b0c10] border border-slate-800 rounded-lg p-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                                            >
+                                              <span className="text-[11px] font-bold text-slate-100">
+                                                {pt.name}
+                                              </span>
+                                              <div className="flex flex-wrap items-center gap-1">
+                                                {statusChoices.map(opt => {
+                                                  const isActive = currentSt === opt.val;
+                                                  return (
+                                                    <button
+                                                      key={opt.val}
+                                                      type="button"
+                                                      onClick={() => {
+                                                        setScheduleActionDrafts(prev => ({
+                                                          ...prev,
+                                                          [cardKey]: {
+                                                            ...prev[cardKey],
+                                                            productStatuses: {
+                                                              ...(prev[cardKey]?.productStatuses || {}),
+                                                              [pKey]: opt.val
+                                                            }
+                                                          }
+                                                        }));
+                                                      }}
+                                                      className={`px-2 py-0.5 rounded-md border text-[10px] font-bold transition-all cursor-pointer ${
+                                                        isActive
+                                                          ? opt.activeCls
+                                                          : 'bg-[#171a24] border-slate-700/80 text-slate-400 hover:text-slate-200'
+                                                      }`}
+                                                    >
+                                                      {opt.icon} {opt.label}
+                                                    </button>
+                                                  );
+                                                })}
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+
+                                    {sch.desc && (
+                                      <p className="text-[10px] text-slate-400 leading-relaxed">
+                                        💡 {sch.desc}
+                                      </p>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
                           </div>
-                          <ul className="space-y-1.5 text-slate-300">
-                            {msg.actions.schedule.map((sch, idx) => (
-                              <li key={idx} className="text-[11px] space-y-0.5">
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span className="font-mono text-[#e0a96d] font-bold">{sch.time}</span>
-                                  <strong className="text-slate-100">{sch.title}</strong>
-                                  {Array.isArray(sch.productsToAdd) && sch.productsToAdd.map((pt, pIdx) => (
-                                    <span key={pIdx} className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold">
-                                      {pt.status === 'to_buy' ? '🛒 Por comprar:' : '✅ Ya lo tengo:'} {pt.name}
-                                    </span>
-                                  ))}
-                                </div>
-                                {sch.desc && <p className="text-[10px] text-slate-400">{sch.desc}</p>}
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       {/* Pet Guide Actions (Mona & Displasia) */}
                       {Array.isArray(msg.actions.petGuide) && msg.actions.petGuide.length > 0 && (

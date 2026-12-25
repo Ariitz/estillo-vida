@@ -1877,8 +1877,10 @@ Si necesitas agregar el brasier recomendado a tu lista de compras, usa el botón
     }
 
     const pLow = `${cleanProdName} ${explicitSecondProd} ${userText}`.toLowerCase();
-    const isAlreadyOwned = !/por\s+comprar|quiero\s+comprar|pienso\s+comprar|idea/i.test(userText);
-    const prodStatus = isAlreadyOwned ? 'owned' : 'to_buy';
+    const isToTryIntent = /por\s+probar|quiero\s+probar|me\s+gustar[ií]a\s+probar|pensando\s+en\s+probar|qu[eé]\s+tal\s+es|recomiendas/i.test(userText);
+    const isToBuyIntent = /por\s+comprar|quiero\s+comprar|pienso\s+comprar|idea/i.test(userText);
+    const isAlreadyOwned = !isToTryIntent && !isToBuyIntent && /compr[eé]|tengo|adquir[ií]|me\s+regalaron|ya\s+lo\s+tengo/i.test(userText);
+    const prodStatus = isToTryIntent ? 'to_try' : isToBuyIntent ? 'to_buy' : (isAlreadyOwned ? 'owned' : 'to_try');
 
     // Collect all existing products from schedule and householdItems to detect functional overlap
     const allExistingProducts = [];
@@ -1985,6 +1987,18 @@ Si necesitas agregar el brasier recomendado a tu lista de compras, usa el botón
 
       updatedDesc = `Alternar ${existingShampoo} y ${cleanProdName} entre lavados, acondicionador de medios a puntas (5 min), jabón de arroz, limpiador facial CeraVe, enjuague frío.`;
     }
+    // 2.5. PROTECTOR SOLAR CAPILAR / TERMOPROTECTOR / SPRAY O ACEITE PARA EL CABELLO (NO compite con protector solar facial)
+    else if (/(protector\s+solar|bloqueador|fps|spf|uv|t[eé]rmic|termoprotector|spray|bruma|s[eé]rum|aceite|crema\s+para\s+peinar|leave[\s-]?in).*(cabello|pelo|capilar|puntas|frizz)|(cabello|pelo|capilar|puntas).*(protector\s+solar|bloqueador|fps|spf|uv|t[eé]rmic|termoprotector|spray|bruma|s[eé]rum|aceite|leave[\s-]?in)/i.test(pLow)) {
+      const hairBlock = currentSchedule.find(s => s && /cabello|pelo|puntas|ducha|skin\s*care\s*ma[nñ]ana/i.test(`${s.title || ''} ${s.desc || ''}`));
+      targetTime = hairBlock?.time || '06:30 AM';
+      targetTitle = hairBlock?.title || 'Skin care mañana';
+      targetCategory = 'Cabello';
+      stepOrderText = 'En el paso de **Cabello** de tu rutina de mañana (después de desenredar y antes de salir al sol o usar calor), rocía o aplica de medios a puntas de forma ligera para proteger la fibra capilar del sol, oxidación del color y frizz.';
+      compatibilityText = `✨ **Totalmente complementario (NO sustituye tu protector solar facial):** **${cleanProdName}** protege la cutícula y el brillo del cabello frente a rayos UV y calor. Puedes usarlo junto con tu rutina de cabello actual (antes de tus gotas de aceite en puntas si es bruma/spray, o en lugar de aceite pesado si ya trae siliconas ligeras).`;
+      updatedDesc = hairBlock?.desc
+        ? hairBlock.desc
+        : `Cabello: Desenreda suavemente y aplica ${cleanProdName} de medios a puntas antes de exponerte al sol.`;
+    }
     // 3. ACTIVOS NOCTURNOS / EXFOLIANTES / SUEROS DE NOCHE (Alternar en noches distintas - Skin Cycling)
     else if (/[aá]cido\s+(glic[oó]lico|salic[ií]lico|l[aá]ctico|mandelico|azelaico)|peeling|exfoliante\s+qu[ií]mico|retinal|retinol|tretino[ií]na|adapaleno|noche|nocturn|despigmentante|manchas|concha\s+n[aá]car|teatrical/i.test(pLow)) {
       targetTime = '09:30 PM';
@@ -2023,8 +2037,8 @@ Si necesitas agregar el brasier recomendado a tu lista de compras, usa el botón
         protocol: 'Cada 3 noches dentro de tu rotación nocturna.'
       };
     }
-    // 4. LIMPIADOR FACIAL / JABÓN FACIAL / CREMA FACIAL DÍA / BLOQUEADOR (Sustitutos: esperar a terminar)
-    else if (/limpiador\s+facial|gel\s+limpiador|espuma\s+facial|agua\s+micelar|crema\s+hidratante|bloqueador|protector\s+solar|fps|pond'?s/i.test(pLow)) {
+    // 4. LIMPIADOR FACIAL / JABÓN FACIAL / CREMA FACIAL DÍA / BLOQUEADOR FACIAL (Sustitutos: esperar a terminar)
+    else if (/limpiador\s+facial|gel\s+limpiador|espuma\s+facial|agua\s+micelar|crema\s+hidratante|bloqueador|protector\s+solar|fps|pond'?s/i.test(pLow) && !/cabello|pelo|capilar/i.test(pLow)) {
       const isCleanser = /limpiador|gel\s+limpiador|espuma|micelar/i.test(pLow);
       targetTime = '06:30 AM';
       targetTitle = isCleanser ? 'Skin care mañana / Ducha' : 'Skin care mañana';
@@ -2137,9 +2151,11 @@ Usa los botones de acción aquí abajo para **aplicar esta estrategia en tu Ruti
             repurchaseVerdict:
               productComparison?.strategy === 'wait_until_finished' && productComparison?.winnerProduct !== cleanProdName
                 ? 'buy_later'
-                : isAlreadyOwned
-                ? 'yes'
-                : 'need_to_buy',
+                : prodStatus === 'to_try'
+                ? 'maybe'
+                : prodStatus === 'to_buy'
+                ? 'need_to_buy'
+                : 'yes',
             notes: productComparison
               ? `${productComparison.strategyBadge}. ${productComparison.repurchaseRecommendation.replace(/\*\*/g, '')}`
               : `Integrado en el bloque "${targetTitle}" (${targetTime}).`
@@ -2456,8 +2472,8 @@ Tu tarea es doble:
      b) **💇‍♀️ Qué Peinado ("peinado") le queda mejor y cuál evitar**: Recomiéndale el peinado ideal según el cuello/escote de la playera, blusa u outfit (ej. escote en V → semi-recogido con ondas suaves despejando clavículas; cuello redondo/cerrado o hoodie → coleta media-alta o chongo pulido con su Scrunchie de satén para alargar el cuello; con blazer → semi-recogido pulido o low bun) y qué peinado evitar.
      c) **👚 Con qué prendas de SU ARMARIO ACTUAL combinarla + Sugerencia de compra**: Menciona por nombre exacto las prendas de la lista "PRENDAS EN EL ARMARIO ACTUAL DE LA USUARIA" con las que mejor combina, y si le sugieres comprar alguna prenda (ej. una blusa con escote en V), recuérdale con qué bra usarla y qué evitar.
      d) **💡 Cómo mejorar el uso de esa prenda y 🚫 qué EVITAR cuando la use**: Tips prácticos de estilismo (fajado francés, proporción de tercios, largo de mangas) y errores específicos a evitar.
-   - Si la usuaria sube o menciona UN PRODUCTO NUEVO o DOS PRODUCTOS SIMILARES/SUPLEMENTARIOS (ej. Terssura crema corporal y Nivea crema corporal, o dos shampoos, dos limpiadores, dos cremas hidratantes):
-     a) **Cómo agregarlo a su rutina**: Dinos con precisión en qué bloque existente de su rutina diaria (hora y título del paso) y en qué orden exacto aplicarlo.
+   - Si la usuaria pregunta, sube o menciona UN PRODUCTO NUEVO (ej. protector solar para el cabello, sérum, crema, shampoo, aceite, spray térmico, suplemento) o DOS PRODUCTOS SIMILARES/SUPLEMENTARIOS (ej. Terssura crema corporal y Nivea crema corporal, o dos shampoos, dos limpiadores, dos cremas hidratantes):
+     a) **Cómo agregarlo a su rutina**: Dinos con precisión en qué bloque existente de su rutina diaria (hora y título EXACTO de la lista "RUTINA DIARIA ACTUAL") y en qué orden/paso exacto aplicarlo. Diferencia claramente entre productos para el **cabello** (ej. protector solar capilar o termoprotector va en el paso de Cabello y NO sustituye al protector solar facial) vs productos faciales o corporales. SIEMPRE incluye tanto "actions.schedule" (con "productsToAdd") como "actions.products" para que pueda elegir su estado (owned, to_buy, to_try o never) y agregarlo con 1 clic.
      b) **Evaluación de Traslape (¿Esperar a terminar el actual o Alternar?)**:
         - **CASO A ("wait_until_finished" - ⏳ Esperar a que se termine el actual)**: Si el producto cumple la misma función diaria que otro que ya tiene abierto (ej. tener crema corporal Terssura y crema corporal Nivea, dos limpiadores faciales diarios, dos bloqueadores diarios, dos pastas dentales) y usar los dos al mismo tiempo NO le da ningún beneficio real extra, dile explícitamente: **"⏳ Espera a que se termine [Producto A] antes de empezar [Producto B]"** para evitar oxidación de activos, desperdicio y saturación.
         - **CASO B ("alternate" - 🔄 Sí conviene alternar)**: Si alternar ambos productos SÍ tiene un beneficio dermatológico o tricológico real (por ejemplo, en los **Shampoos** se recomienda alternar un shampoo estimulante como Chile/Romero con uno hidratante/reparador o anticaspa para evitar acostumbramiento del cuero cabelludo; o en **Activos Nocturnos / Skin Cycling** alternar Retinol en Noche A con Concha Nácar / Exfoliante en Noche B), explícale por qué sí conviene alternarlos y qué días usar cada uno.
@@ -2500,8 +2516,8 @@ Responde EXCLUSIVAMENTE con un JSON válido con esta estructura exacta:
     "products": [
       {
         "name": "Nombre completo del producto",
-        "category": "Skincare" | "Dental" | "Higiene" | "Despensa" | "Limpieza" | "Otros",
-        "repurchaseVerdict": "yes" | "need_to_buy" | "no",
+        "category": "Skincare" | "Cabello" | "Dental" | "Higiene" | "Suplementos" | "Despensa" | "Limpieza" | "Otros",
+        "repurchaseVerdict": "yes" | "need_to_buy" | "maybe" | "no",
         "notes": "Para qué sirve, si queda en espera o cuál conservar para próxima compra"
       }
     ],
@@ -2532,7 +2548,7 @@ Responde EXCLUSIVAMENTE con un JSON válido con esta estructura exacta:
         "isRoutine": true,
         "routineStatus": "active" | "idea",
         "productsToAdd": [
-          { "name": "Nombre del producto", "status": "owned" | "to_buy" | "avoid" }
+          { "name": "Nombre del producto", "status": "owned" | "to_buy" | "to_try" | "never" }
         ]
       }
     ],
@@ -2596,14 +2612,20 @@ Responde EXCLUSIVAMENTE con un JSON válido con esta estructura exacta:
 
       const parsed = JSON.parse(cleaned);
       if (parsed.replyText) {
+        const parsedProducts = Array.isArray(parsed.actions?.products) ? parsed.actions.products : [];
+        const parsedSchedule = Array.isArray(parsed.actions?.schedule) ? parsed.actions.schedule : [];
+        const resolvedSchedule =
+          parsedSchedule.length > 0
+            ? parsedSchedule
+            : (parsedProducts.length > 0 && Array.isArray(fallbackResult.actions?.schedule) ? fallbackResult.actions.schedule : []);
         return {
           replyText: parsed.replyText,
           actions: {
             productComparison: parsed.actions?.productComparison || fallbackResult.actions?.productComparison || null,
-            products: Array.isArray(parsed.actions?.products) ? parsed.actions.products : [],
+            products: parsedProducts.length > 0 ? parsedProducts : (Array.isArray(fallbackResult.actions?.products) ? fallbackResult.actions.products : []),
             selfCare: Array.isArray(parsed.actions?.selfCare) ? parsed.actions.selfCare : [],
             timers: Array.isArray(parsed.actions?.timers) ? parsed.actions.timers : [],
-            schedule: Array.isArray(parsed.actions?.schedule) ? parsed.actions.schedule : [],
+            schedule: resolvedSchedule,
             petGuide: Array.isArray(parsed.actions?.petGuide) ? parsed.actions.petGuide : []
           }
         };
