@@ -1843,10 +1843,97 @@ Si necesitas agregar el brasier recomendado a tu lista de compras, usa el botón
     };
   }
 
+  // -1. Post-meal Oral Hygiene / Dental Routine ("higiene oral después de cada comida", "limpieza dental", "cepillado", etc.)
+  const isOralHygieneRoutineRequest =
+    /(higiene\s+(oral|dental|bucal)|limpieza\s+(oral|dental|bucal)|cepillado(\s+dental|\s+de\s+dientes)?|lavar(me)?\s+(los\s+)?dientes|(despu[eé]s|tras)\s+de\s+cada\s+comida.*(oral|dental|dientes|cepill|boca))/i.test(userText) &&
+    !/mona|perr|mascota|displasia/i.test(lower);
+
+  if (isOralHygieneRoutineRequest) {
+    return {
+      replyText: `### 🪥 Protocolo de Higiene Oral Después de Cada Comida
+
+Para cuidar tu esmalte dental y mantener una higiene impecable durante todo el día, lo ideal es estructurarlo en **3 bloques independientes** (uno después de cada comida principal), respetando siempre la regla odontológica de **esperar 20–30 minutos tras comer** (o enjuagar primero con agua natural) para evitar cepillar sobre esmalte debilitado por ácidos:
+
+1. **🌅 09:15 AM — Limpieza oral después del desayuno (Mañana):**
+   - Enjuague con agua natural tras el desayuno (esperar 20–30 min), cepillo suave a 45° con pasta dental preventiva e hilo dental.
+2. **☀️ 03:00 PM — Limpieza oral después de la comida (Tarde):**
+   - Enjuague con agua tras la comida (esperar 20–30 min), cepillo suave a 45° con pasta dental preventiva e hilo dental.
+3. **🌙 09:45 PM — Limpieza oral después de la cena / nocturna profunda (Noche):**
+   - Hilo dental, raspador lingual de cobre/acero, cepillo suave a 45° con pasta dental preventiva y enjuague bucal sin alcohol antes de dormir.
+
+---
+Usa la tarjeta interactiva de abajo para **integrar los 3 bloques directo a tu Rutina Diaria** y ajustar el estado (**✅ Lo tengo / 🛒 Por comprar / 🧪 Por probar / 🚫 No usar**) de cada producto dental en tu catálogo.`,
+      actions: {
+        products: [
+          { name: 'Pasta Dental Preventiva', category: 'Dental', repurchaseVerdict: 'yes', notes: 'Limpieza preventiva después de cada comida.' },
+          { name: 'Cepillo Dental de Cerdas Suaves', category: 'Dental', repurchaseVerdict: 'yes', notes: 'Cepillado a 45° para proteger encías y esmalte.' },
+          { name: 'Hilo Dental', category: 'Dental', repurchaseVerdict: 'yes', notes: 'Uso indispensable tras comidas y especialmente en la noche.' },
+          { name: 'Raspador Lingual de Cobre/Acero', category: 'Dental', repurchaseVerdict: 'yes', notes: 'Limpieza lingual matutina y nocturna.' },
+          { name: 'Enjuague Bucal Sin Alcohol', category: 'Dental', repurchaseVerdict: 'maybe', notes: 'Sello nocturno antes de dormir sin resecar mucosas.' }
+        ],
+        selfCare: [],
+        timers: [
+          {
+            name: 'Cepillado Dental Completo (2 min)',
+            durationSeconds: 120,
+            category: 'health',
+            description: '30 segundos por cuadrante con cepillo de cerdas suaves a 45°.'
+          }
+        ],
+        schedule: [
+          {
+            time: '09:15 AM',
+            category: 'morning',
+            title: 'Limpieza oral después del desayuno',
+            desc: 'Enjuague con agua tras el desayuno (esperar 20-30 min para proteger el esmalte), cepillo suave a 45° con pasta dental preventiva e hilo dental.',
+            tag: 'wellness',
+            isRoutine: true,
+            routineStatus: 'active',
+            productsToAdd: [
+              { name: 'Pasta Dental Preventiva', status: 'owned' },
+              { name: 'Cepillo Dental de Cerdas Suaves', status: 'owned' },
+              { name: 'Hilo Dental', status: 'owned' }
+            ]
+          },
+          {
+            time: '03:00 PM',
+            category: 'afternoon',
+            title: 'Limpieza oral después de la comida',
+            desc: 'Enjuague con agua tras la comida (esperar 20-30 min para proteger el esmalte), cepillo suave a 45° con pasta dental preventiva e hilo dental.',
+            tag: 'wellness',
+            isRoutine: true,
+            routineStatus: 'active',
+            productsToAdd: [
+              { name: 'Pasta Dental Preventiva', status: 'owned' },
+              { name: 'Cepillo Dental de Cerdas Suaves', status: 'owned' },
+              { name: 'Hilo Dental', status: 'owned' }
+            ]
+          },
+          {
+            time: '09:45 PM',
+            category: 'night',
+            title: 'Limpieza oral después de la cena (nocturna)',
+            desc: 'Hilo dental, raspador lingual de cobre/acero, cepillo suave a 45° con pasta dental preventiva y enjuague bucal sin alcohol antes de dormir.',
+            tag: 'wellness',
+            isRoutine: true,
+            routineStatus: 'active',
+            productsToAdd: [
+              { name: 'Hilo Dental', status: 'owned' },
+              { name: 'Raspador Lingual de Cobre/Acero', status: 'owned' },
+              { name: 'Pasta Dental Preventiva', status: 'owned' },
+              { name: 'Enjuague Bucal Sin Alcohol', status: 'to_try' }
+            ]
+          }
+        ],
+        petGuide: []
+      }
+    };
+  }
+
   // 0. New Product Integration & Equivalent Product Comparison ("compré...", "subí...", "tengo X y Y", "crema corporal", "shampoo", etc.)
   const isNewProductIntegration =
     /compr[eé]|adquir[ií]|subo|sub[ií]|nuevo\s+producto|agregar.*rutina|integrar.*rutina|c[oó]mo\s+(lo\s+)?(uso|agrego|aplico|meto)|en\s+qu[eé]\s+paso|a\s+qu[eé]\s+hora\s+(lo\s+)?(uso|aplico|tomo)|terssura|nivea|lubriderm|cetaphil|eucerin|garnier|loreal|l'or[eé]al|pantene|head\s*&\s*shoulders|elvive|cerave|pond'?s|neutrogena|la\s+roche|bioderma|isdin|vichi|vichy|the\s+ordinary|crema\s+corporal|shampoo|champ[uú]|limpiador|s[eé]rum|suero|bloqueador|protector\s+solar|t[oó]nico|contorno\s+de\s+ojos/i.test(userText) &&
-    !/mona|perr|mascota|displasia/i.test(lower);
+    !/mona|perr|mascota|displasia|higiene\s+(oral|dental|bucal)|limpieza\s+(oral|dental|bucal)|cepillado|dientes/i.test(lower);
 
   if (isNewProductIntegration) {
     // Check if the user explicitly mentioned TWO products in her message (e.g. "tengo terssura crema corporal y tengo una nivea crema corporal")
@@ -2479,6 +2566,8 @@ Tu tarea es doble:
         - **CASO B ("alternate" - 🔄 Sí conviene alternar)**: Si alternar ambos productos SÍ tiene un beneficio dermatológico o tricológico real (por ejemplo, en los **Shampoos** se recomienda alternar un shampoo estimulante como Chile/Romero con uno hidratante/reparador o anticaspa para evitar acostumbramiento del cuero cabelludo; o en **Activos Nocturnos / Skin Cycling** alternar Retinol en Noche A con Concha Nácar / Exfoliante en Noche B), explícale por qué sí conviene alternarlos y qué días usar cada uno.
      c) **Veredicto Comparativo Inmediato (¿Cuál conservar y volver a comprar la próxima vez?)**:
         - En ese mismo momento, compara ambos productos (fórmula, ingredientes clave, textura y beneficio real) y dile claramente **cuál de los dos es mejor para conservar como titular y volver a comprar la próxima vez** ("winnerProduct") y cuál terminar y no volver a comprar ("loserProduct"), o si vale la pena recomprar ambos por su sinergia al alternar.
+   - Si la usuaria pide agregar un **hábito recurrente en varios momentos del día** (por ejemplo: **higiene oral después de cada comida**, pausas activas, estiramientos, hidratación o reaplicación de protector solar):
+     - DEBES devolver **UN bloque separado en "actions.schedule" por cada momento del día** (por ejemplo para higiene oral después de cada comida: uno a las "09:15 AM" con "category": "morning" para después del desayuno, uno a las "03:00 PM" con "category": "afternoon" para después de la comida, y uno a las "09:45 PM" con "category": "night" para después de la cena), cada uno con "routineStatus": "active", "isRoutine": true y sus "productsToAdd".
    - Si habla de Mona o mascotas, ofrece pautas clínicas fundamentadas, dosis seguras y nombres comerciales de primera línea.
 
 2. "actions": Extrae de forma estructurada todos los elementos accionables para que la aplicación los agregue con un solo clic.
@@ -2542,8 +2631,9 @@ Responde EXCLUSIVAMENTE con un JSON válido con esta estructura exacta:
     "schedule": [
       {
         "time": "08:15 AM",
-        "title": "Título del bloque (usa el título exacto del bloque existente si se integra a uno de su rutina actual)",
-        "desc": "Descripción detallada integrando el producto (indicando si queda ⏳ en espera hasta terminar el actual o 🔄 alternando)",
+        "category": "morning" | "afternoon" | "night",
+        "title": "Título del bloque (usa el título exacto del bloque existente si se integra a uno de su rutina actual, o un título claro si es un hábito nuevo)",
+        "desc": "Descripción detallada integrando el producto o los pasos exactos del hábito",
         "tag": "beauty" | "routine" | "wellness" | "work",
         "isRoutine": true,
         "routineStatus": "active" | "idea",
@@ -2617,7 +2707,7 @@ Responde EXCLUSIVAMENTE con un JSON válido con esta estructura exacta:
         const resolvedSchedule =
           parsedSchedule.length > 0
             ? parsedSchedule
-            : (parsedProducts.length > 0 && Array.isArray(fallbackResult.actions?.schedule) ? fallbackResult.actions.schedule : []);
+            : (Array.isArray(fallbackResult.actions?.schedule) ? fallbackResult.actions.schedule : []);
         return {
           replyText: parsed.replyText,
           actions: {

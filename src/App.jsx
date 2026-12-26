@@ -83,12 +83,13 @@ const initialSchedule = [
   { id: 5, time: '07:45 AM', title: 'Ducha metodológica', desc: 'Shampoo de chile/romero, acondicionador de medios a puntas (5 min), jabón de arroz, limpiador facial CeraVe, enjuague frío.', category: 'morning', completed: false },
   { id: 6, time: '08:15 AM', title: 'Secado y cuidado corporal', desc: 'Turbante de microfibra, crema de urea en codos/talones, crema hidratante con FPS 30+.', category: 'morning', completed: false },
   { id: 7, time: '08:45 AM', title: 'Desayuno denso + Suplementación', desc: 'Multivitamínico, Omega-3, Calcio + D3, Biotina, Colágeno disuelto.', category: 'morning', completed: false },
+  { id: 'oral-post-breakfast', time: '09:15 AM', title: 'Limpieza oral después del desayuno', desc: 'Enjuague con agua tras el desayuno (esperar 20-30 min para proteger el esmalte), cepillo suave a 45° con pasta dental preventiva e hilo dental.', category: 'morning', completed: false },
   { id: 8, time: '12:00 PM', title: 'Reaplicación de FPS (Mediodía)', desc: 'Matificar con papel de arroz y aplicar bruma de rosas + protector FPS.', category: 'afternoon', completed: false },
-  { id: 'oral-afternoon', time: '03:00 PM', title: 'Limpieza oral de la tarde', desc: 'Enjuague con agua tras la comida (esperar 20-30 min), cepillo suave a 45°, pasta dental preventiva e hilo dental.', category: 'afternoon', completed: false },
+  { id: 'oral-afternoon', time: '03:00 PM', title: 'Limpieza oral después de la comida', desc: 'Enjuague con agua tras la comida (esperar 20-30 min para proteger el esmalte), cepillo suave a 45° con pasta dental preventiva e hilo dental.', category: 'afternoon', completed: false },
   { id: 9, time: '04:00 PM', title: 'Reaplicación de FPS (Tarde)', desc: 'Brindarle frescura al rostro con bruma de rosas y protector FPS.', category: 'afternoon', completed: false },
   { id: 10, time: '05:00 PM', title: 'Hora del Té', desc: 'Té verde o negro acompañado de sándwiches de pepino y requesón en triángulos sin corteza.', category: 'afternoon', completed: false },
   { id: 11, time: '09:30 PM', title: 'Noche & Skincare rotativo', desc: 'Noches Retinol + CeraVe PM vs Noches Concha Nácar + Teatrical Aclaradora. Perspirex/Drysol (2 veces por semana).', category: 'night', completed: false },
-  { id: 'oral-night', time: '09:45 PM', title: 'Limpieza oral nocturna profunda', desc: 'Hilo dental, raspador lingual de cobre/acero, cepillo suave a 45° con pasta dental preventiva y enjuague bucal sin alcohol antes de dormir.', category: 'night', completed: false },
+  { id: 'oral-night', time: '09:45 PM', title: 'Limpieza oral después de la cena (nocturna)', desc: 'Hilo dental, raspador lingual de cobre/acero, cepillo suave a 45° con pasta dental preventiva y enjuague bucal sin alcohol antes de dormir.', category: 'night', completed: false },
   { id: 12, time: '10:00 PM', title: 'Citrato de Magnesio & Relajación', desc: 'Tomar magnesio, elevar piernas a 90° por 10 min y descanso zen.', category: 'night', completed: false }
 ];
 
@@ -574,25 +575,55 @@ export default function App() {
     return fallback;
   };
 
-  const ensureAfternoonAndNightOralHygiene = (rawList) => {
+  const pendingMigrationPushRef = useRef(false);
+
+  const parseScheduleTimeMinutes = (timeStr = '') => {
+    const match = String(timeStr || '').trim().match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+    if (!match) return -1;
+    let h = parseInt(match[1], 10);
+    const m = parseInt(match[2], 10);
+    const period = (match[3] || '').toUpperCase();
+    if (period === 'PM' && h < 12) h += 12;
+    if (period === 'AM' && h === 12) h = 0;
+    return h * 60 + m;
+  };
+
+  const ensurePostMealOralHygiene = (rawList, { storageFlag = 'aura-migrated-oral-meals-v2' } = {}) => {
     const sanitized = sanitizeScheduleList(rawList);
-    if (localStorage.getItem('aura-migrated-oral-pm-v1') === 'true') {
-      return sanitized;
+    if (localStorage.getItem(storageFlag) === 'true') {
+      return { list: sanitized, didMigrate: false };
     }
     const isOralEntry = (it) =>
-      /higiene\s+oral|limpieza\s+oral|cepillado\s+dental|lavar.*dientes|hilo\s+dental/i.test(
+      /higiene\s+(oral|dental|bucal)|limpieza\s+(oral|dental|bucal)|cepillado|lavar.*dientes|hilo\s+dental|pasta\s+dental/i.test(
         `${it?.title || ''} ${it?.desc || ''}`
       );
+    const hasPostBreakfastOral = sanitized.some(
+      it =>
+        it.category === 'morning' &&
+        isOralEntry(it) &&
+        (/desayuno|despu[eé]s\s+de|post/i.test(`${it.title || ''} ${it.desc || ''}`) ||
+          parseScheduleTimeMinutes(it.time) >= 510)
+    );
     const hasAfternoonOral = sanitized.some(it => it.category === 'afternoon' && isOralEntry(it));
     const hasNightOral = sanitized.some(it => it.category === 'night' && isOralEntry(it));
 
     const toAppend = [];
+    if (!hasPostBreakfastOral) {
+      toAppend.push({
+        id: 'oral-post-breakfast',
+        time: '09:15 AM',
+        title: 'Limpieza oral después del desayuno',
+        desc: 'Enjuague con agua tras el desayuno (esperar 20-30 min para proteger el esmalte), cepillo suave a 45° con pasta dental preventiva e hilo dental.',
+        category: 'morning',
+        completed: false
+      });
+    }
     if (!hasAfternoonOral) {
       toAppend.push({
         id: 'oral-afternoon',
         time: '03:00 PM',
-        title: 'Limpieza oral de la tarde',
-        desc: 'Enjuague con agua tras la comida (esperar 20-30 min), cepillo suave a 45°, pasta dental preventiva e hilo dental.',
+        title: 'Limpieza oral después de la comida',
+        desc: 'Enjuague con agua tras la comida (esperar 20-30 min para proteger el esmalte), cepillo suave a 45° con pasta dental preventiva e hilo dental.',
         category: 'afternoon',
         completed: false
       });
@@ -601,15 +632,17 @@ export default function App() {
       toAppend.push({
         id: 'oral-night',
         time: '09:45 PM',
-        title: 'Limpieza oral nocturna profunda',
+        title: 'Limpieza oral después de la cena (nocturna)',
         desc: 'Hilo dental, raspador lingual de cobre/acero, cepillo suave a 45° con pasta dental preventiva y enjuague bucal sin alcohol antes de dormir.',
         category: 'night',
         completed: false
       });
     }
 
-    localStorage.setItem('aura-migrated-oral-pm-v1', 'true');
-    if (toAppend.length === 0) return sanitized;
+    try {
+      localStorage.setItem(storageFlag, 'true');
+    } catch (e) {}
+    if (toAppend.length === 0) return { list: sanitized, didMigrate: false };
 
     const merged = sanitizeScheduleList([...sanitized, ...toAppend]);
     try {
@@ -618,12 +651,18 @@ export default function App() {
     } catch (e) {
       console.warn('Could not persist migrated oral hygiene schedule:', e);
     }
-    return merged;
+    return { list: merged, didMigrate: true };
   };
 
-  const [schedule, setSchedule] = useState(() =>
-    ensureAfternoonAndNightOralHygiene(getSavedArray('aura-schedule', initialSchedule))
-  );
+  const [schedule, setSchedule] = useState(() => {
+    const res = ensurePostMealOralHygiene(getSavedArray('aura-schedule', initialSchedule), {
+      storageFlag: 'aura-migrated-oral-meals-v2'
+    });
+    if (res.didMigrate) {
+      pendingMigrationPushRef.current = true;
+    }
+    return res.list;
+  });
 
   const [selfCareActivities, setSelfCareActivities] = useState(() =>
     sanitizeSelfCareList(getSavedArray('aura-selfcare', initialSelfCareActivities))
@@ -903,9 +942,14 @@ export default function App() {
       localStorage.setItem('aura-water', wt.toString());
     }
     if (Array.isArray(data.schedule)) {
-      const sanitized = sanitizeScheduleList(data.schedule);
-      setSchedule(sanitized);
-      localStorage.setItem('aura-schedule', JSON.stringify(sanitized));
+      const migrated = ensurePostMealOralHygiene(data.schedule, {
+        storageFlag: 'aura-migrated-oral-meals-v2-cloud'
+      });
+      setSchedule(migrated.list);
+      localStorage.setItem('aura-schedule', JSON.stringify(migrated.list));
+      if (migrated.didMigrate) {
+        pendingMigrationPushRef.current = true;
+      }
     }
     if (Array.isArray(data.selfCareActivities)) {
       const sanitized = sanitizeSelfCareList(data.selfCareActivities);
@@ -1227,6 +1271,29 @@ export default function App() {
     bagEssentials,
     geminiApiKey
   ]);
+
+  // One-time cloud push when a schedule migration adds missing post-meal oral hygiene blocks
+  useEffect(() => {
+    if (!pendingMigrationPushRef.current) return;
+    if (!db || !isSyncActive || !isAutoSyncEnabled || !firebaseConfig.syncKey) return;
+
+    const handler = setTimeout(async () => {
+      if (!pendingMigrationPushRef.current) return;
+      pendingMigrationPushRef.current = false;
+      try {
+        const now = Date.now();
+        lastLocalUpdateRef.current = now;
+        safeSetLocalStorage('aura-last-updated', now.toString());
+        const docRef = doc(db, 'users', firebaseConfig.syncKey);
+        await setDoc(docRef, buildSafeCloudPayload(now));
+        setLastSyncTime(new Date().toLocaleTimeString());
+      } catch (error) {
+        console.error('Migration autosync write error:', error);
+      }
+    }, 900);
+
+    return () => clearTimeout(handler);
+  }, [db, isSyncActive, isAutoSyncEnabled, firebaseConfig.syncKey, schedule]);
 
   // ==========================================
   // SYNC TO LOCAL STORAGE

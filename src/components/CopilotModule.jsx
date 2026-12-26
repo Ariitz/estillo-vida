@@ -294,8 +294,37 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
     }
   }, [copilotInitialPrompt]);
 
+  const parseScheduleMinutes = (timeStr = '') => {
+    const match = String(timeStr || '').trim().match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+    if (!match) return -1;
+    let h = parseInt(match[1], 10);
+    const m = parseInt(match[2], 10);
+    const period = (match[3] || '').toUpperCase();
+    if (period === 'PM' && h < 12) h += 12;
+    if (period === 'AM' && h === 12) h = 0;
+    return h * 60 + m;
+  };
+
+  const inferScheduleCategoryFromTime = (timeStr = '', fallbackCat = '') => {
+    if (['morning', 'afternoon', 'night'].includes(fallbackCat)) return fallbackCat;
+    const raw = String(timeStr || '').trim().toUpperCase();
+    if (!raw) return 'morning';
+    if (raw.includes('AM')) return 'morning';
+    if (raw.includes('PM')) {
+      const hour = parseInt(raw.split(':')[0], 10) || 12;
+      return (hour < 6 || hour === 12) ? 'afternoon' : 'night';
+    }
+    const mins = parseScheduleMinutes(raw);
+    if (mins >= 0) {
+      if (mins < 12 * 60) return 'morning';
+      if (mins < 18 * 60) return 'afternoon';
+      return 'night';
+    }
+    return 'morning';
+  };
+
   // Helper for duplicate / similarity detection
-  const findItemConflict = (newItemName, existingList, nameKey = 'title') => {
+  const findItemConflict = (newItemName, existingList, nameKey = 'title', options = {}) => {
     if (!newItemName || !existingList || !Array.isArray(existingList)) return null;
 
     const normalize = (str) =>
@@ -308,13 +337,33 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
 
     const cleanNew = normalize(newItemName);
     const newWords = cleanNew.split(/\s+/).filter(w => w.length > 2);
-    const stopWords = new Set(['con', 'para', 'del', 'los', 'las', 'una', 'uno', 'por', 'que', 'min', 'sesion', 'rutina', 'crema', 'serum', 'cremas', 'tiempo', 'facial', 'coreana', 'extracto']);
+    const stopWords = new Set(['con', 'para', 'del', 'los', 'las', 'una', 'uno', 'por', 'que', 'min', 'sesion', 'rutina', 'crema', 'serum', 'cremas', 'tiempo', 'facial', 'coreana', 'extracto', 'despues', 'cada', 'limpieza', 'higiene']);
     const significantNewWords = newWords.filter(w => !stopWords.has(w));
+    const targetCategory = options?.category || null;
+    const newMins = options?.time ? parseScheduleMinutes(options.time) : -1;
+    const isNewOral = /oral|dental|bucal|cepillado|dientes/.test(cleanNew);
+    const isNewPostBreakfast = /desayuno|despues|post/.test(cleanNew) || (newMins >= 510 && newMins < 720);
 
     for (const item of existingList) {
       if (!item) continue;
+
+      // For schedule blocks, respect time-of-day category so morning/afternoon/night blocks never collide
+      if (targetCategory) {
+        const itemCat = inferScheduleCategoryFromTime(item.time, item.category);
+        if (itemCat !== targetCategory) continue;
+      }
+
       const existingName = normalize(item[nameKey] || item.name || item.title || '');
       if (!existingName) continue;
+
+      // Distinguish wake-up oral hygiene (06:15 AM) from post-breakfast oral hygiene (09:15 AM)
+      if (targetCategory === 'morning' && isNewOral && /oral|dental|bucal|cepillado|dientes/.test(existingName)) {
+        const itemMins = parseScheduleMinutes(item.time);
+        const isExistingPostBreakfast =
+          /desayuno|despues|post/.test(normalize(`${item.title || ''} ${item.desc || ''}`)) ||
+          (itemMins >= 510 && itemMins < 720);
+        if (isNewPostBreakfast !== isExistingPostBreakfast) continue;
+      }
 
       // Direct match or substring inclusion
       if (cleanNew === existingName || cleanNew.includes(existingName) || existingName.includes(cleanNew)) {
@@ -450,8 +499,9 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
 
   const inferCopilotCatalogCategory = (prodName = '', contextText = '') => {
     const ctx = normalizeCopilotText(`${prodName} ${contextText}`);
+    if (/hilo dental|pasta dental|enjuague bucal|cepillo dental|raspador lingual|dental|bucal|oral/i.test(ctx)) return 'Dental';
     if (/cabello|pelo|capilar|shampoo|acondicionador|puntas|frizz|termoprotector|aceite.*almendras/i.test(ctx)) return 'Cabello';
-    if (/hilo dental|pasta dental|enjuague bucal|desodorante|perspirex|jabon|higiene|corporal/i.test(ctx)) return 'Higiene';
+    if (/desodorante|perspirex|jabon|higiene|corporal/i.test(ctx)) return 'Higiene';
     if (/vitamina|magnesio|omega|colageno|biotina|suplemento|proteina|creatina/i.test(ctx)) return 'Suplementos';
     if (/perr|mona|mascota/i.test(ctx)) return 'Mascota';
     return 'Skincare';
@@ -491,38 +541,93 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
     const safeSched = sanitizeScheduleList(schedule);
     if (safeSched.length === 0) return null;
 
+    const titleDescNorm = normalizeCopilotText(`${schAction?.title || ''} ${schAction?.desc || ''}`);
     const hintText = normalizeCopilotText(`${schAction?.title || ''} ${schAction?.desc || ''} ${prodNames.join(' ')}`);
-    const isHair = /cabello|pelo|capilar|puntas|frizz|termoprotector|shampoo|acondicionador/i.test(hintText);
-    const isNight = /noche|nocturn|retinol|pm|dormir|concha nacar/i.test(hintText) || String(schAction?.time || '').includes('PM');
+    const actionCat = inferScheduleCategoryFromTime(schAction?.time, schAction?.category);
+    const actionMins = parseScheduleMinutes(schAction?.time || '');
 
-    // 1. Direct conflict/title match
+    const isOralHabit = /higiene\s+(oral|dental|bucal)|limpieza\s+(oral|dental|bucal)|cepillado|dientes|hilo\s+dental|pasta\s+dental|enjuague\s+bucal|raspador\s+lingual/i.test(hintText);
+    const isStandaloneHabit =
+      isOralHabit ||
+      /estiramiento|meditaci|caminata|ejercicio|entrenamiento|pausa\s+activa|hidrataci|tomar\s+agua|descanso|lectura|sueno|dormir|desayuno|comida|cena|merienda|te\s+verde|hora\s+del\s+te/i.test(titleDescNorm);
+
+    // 1. Direct conflict/title match scoped to the same time-of-day category
     if (schAction?.title) {
-      const byTitle = findItemConflict(schAction.title, safeSched, 'title');
+      const byTitle = findItemConflict(schAction.title, safeSched, 'title', {
+        category: actionCat,
+        time: schAction?.time
+      });
       if (byTitle) return byTitle;
     }
 
-    // 2. Hair product -> prefer block that explicitly mentions "cabello" in its steps or morning routine
+    // 2. For oral hygiene specifically: only match an existing oral block in the SAME meal/time-of-day slot; otherwise create a new block!
+    if (isOralHabit) {
+      const isOralBlock = (s) =>
+        /higiene\s+(oral|dental|bucal)|limpieza\s+(oral|dental|bucal)|cepillado|dientes|hilo\s+dental/i.test(
+          normalizeCopilotText(`${s.title || ''} ${s.desc || ''}`)
+        );
+      if (actionCat === 'morning') {
+        const isPostBreakfast = /desayuno|despues|post/i.test(titleDescNorm) || actionMins >= 510;
+        const matchedMorningOral = safeSched.find(s => {
+          if (inferScheduleCategoryFromTime(s.time, s.category) !== 'morning' || !isOralBlock(s)) return false;
+          const sMins = parseScheduleMinutes(s.time || '');
+          const sIsPostBreakfast =
+            /desayuno|despues|post/i.test(normalizeCopilotText(`${s.title || ''} ${s.desc || ''}`)) || sMins >= 510;
+          return sIsPostBreakfast === isPostBreakfast;
+        });
+        return matchedMorningOral || null;
+      }
+      const sameSlotOral = safeSched.find(
+        s => inferScheduleCategoryFromTime(s.time, s.category) === actionCat && isOralBlock(s)
+      );
+      return sameSlotOral || null;
+    }
+
+    // 3. For other standalone new habits (exercise, stretching, tea, walk, etc.) or explicit isNewBlock:
+    //    do NOT hijack Skin care mañana / Noche & Skincare rotativo — return null so Copilot creates a new block!
+    if (schAction?.isNewBlock === true || isStandaloneHabit) {
+      return null;
+    }
+
+    const isHair = /cabello|pelo|capilar|puntas|frizz|termoprotector|shampoo|acondicionador/i.test(hintText);
+    const isSupplement = /vitamina|magnesio|omega|colageno|biotina|suplemento|proteina|creatina|calcio|probiotico/i.test(hintText);
+    const isBeautyOrSkincare = /skin|rostro|facial|serum|suero|crema|protector\s+solar|bloqueador|fps|spf|retinol|concha\s+nacar|teatrical|limpiador|tonico|contorno|ojeras|rodillo|mascarilla|corporal|ducha|urea|exfoliante/i.test(hintText);
+
+    // 4. Hair product -> prefer block that explicitly mentions "cabello" in its steps or morning routine
     if (isHair) {
       const withHairStep = safeSched.find(s => /cabello|puntas|frizz/i.test(`${s.title || ''} ${s.desc || ''}`));
       if (withHairStep) return withHairStep;
     }
 
-    // 3. Match by time
-    if (schAction?.time) {
+    // 5. Supplement -> prefer supplement/breakfast or magnesium night block
+    if (isSupplement) {
+      const suppBlock = safeSched.find(
+        s =>
+          inferScheduleCategoryFromTime(s.time, s.category) === actionCat &&
+          /suplement|desayuno|magnesio/i.test(normalizeCopilotText(`${s.title || ''} ${s.desc || ''}`))
+      );
+      if (suppBlock) return suppBlock;
+    }
+
+    // 6. Match by exact time ONLY when compatible with beauty/skincare or same category
+    if (schAction?.time && isBeautyOrSkincare) {
       const byTime = safeSched.find(s => String(s.time || '').trim().toLowerCase() === String(schAction.time).trim().toLowerCase());
       if (byTime) return byTime;
     }
 
-    // 4. Match by morning/night skincare block
-    if (isNight) {
-      const nightBlock = safeSched.find(s => s.category === 'night' && /skin|rostro|noche|facial/i.test(`${s.title} ${s.desc}`));
-      if (nightBlock) return nightBlock;
-    } else {
-      const morningBlock = safeSched.find(s => s.category === 'morning' && /skin|rostro|facial|ma[nñ]ana|ducha/i.test(`${s.title} ${s.desc}`));
-      if (morningBlock) return morningBlock;
+    // 7. Match by morning/night skincare block ONLY for actual skincare/beauty products
+    if (isBeautyOrSkincare) {
+      if (actionCat === 'night' || /noche|nocturn|retinol|pm|dormir|concha nacar/i.test(hintText)) {
+        const nightBlock = safeSched.find(s => s.category === 'night' && /skin|rostro|noche|facial/i.test(`${s.title} ${s.desc}`));
+        if (nightBlock) return nightBlock;
+      } else {
+        const morningBlock = safeSched.find(s => s.category === 'morning' && /skin|rostro|facial|ma[nñ]ana|ducha/i.test(`${s.title} ${s.desc}`));
+        if (morningBlock) return morningBlock;
+      }
     }
 
-    return safeSched[0] || null;
+    // Default: create a clean new block instead of blindly stuffing into safeSched[0]
+    return null;
   };
 
   const findBestStepInBlock = (block, prodNames = [], descHint = '') => {
@@ -698,10 +803,18 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
       executedActions: { ...(m.executedActions || {}), schedule: true, products: true }
     } : m));
 
+    const newCount = finalScheduleToAdd.length;
+    const updatedCount = itemsToReplace.length;
+    const summaryParts = [];
+    if (newCount > 0) summaryParts.push(`${newCount} bloque${newCount > 1 ? 's' : ''} nuevo${newCount > 1 ? 's' : ''}`);
+    if (updatedCount > 0) summaryParts.push(`${updatedCount} bloque${updatedCount > 1 ? 's' : ''} actualizado${updatedCount > 1 ? 's' : ''}`);
+
     showToast(
       'success',
       '✅ Rutina y Catálogo Actualizados',
-      `Se integraron los productos en tu Rutina Diaria y se guardaron con su estado en tu Catálogo.`
+      summaryParts.length > 0
+        ? `Se integraron ${summaryParts.join(' y ')} en tu Rutina Diaria y se sincronizaron los productos en tu Catálogo.`
+        : `Se integraron los productos en tu Rutina Diaria y se guardaron con su estado en tu Catálogo.`
     );
   };
 
@@ -762,20 +875,16 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
         });
       } else {
         const timeStr = typeof sch.time === 'string' && sch.time.trim() ? sch.time : '08:00 AM';
-        let cat = 'morning';
-        if (timeStr.includes('PM')) {
-          const hour = parseInt(timeStr.split(':')[0], 10) || 12;
-          cat = (hour < 6 || hour === 12) ? 'afternoon' : 'night';
-        }
+        const resolvedCat = inferScheduleCategoryFromTime(timeStr, sch.category);
         newBlocksToAdd.push({
           id: 'sch-' + Date.now() + '-' + schIdx + '-' + Math.random().toString(36).substr(2, 4),
           time: timeStr,
           title: sch.title || 'Bloque de Rutina',
           desc: sch.desc || `Integrar: ${finalProducts.map(p => p.name).join(', ')}.`,
-          category: sch.category || cat,
+          category: resolvedCat,
           completed: false,
-          tag: sch.tag || 'beauty',
-          routineStatus: finalProducts.every(p => p.status === 'owned') ? 'active' : 'idea',
+          tag: sch.tag || 'routine',
+          routineStatus: sch.routineStatus === 'idea' ? 'idea' : 'active',
           products: finalProducts,
           isRoutine: true
         });
@@ -1080,7 +1189,10 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
     const directMerges = [];
 
     preparedItems.forEach(newItem => {
-      const existing = findItemConflict(newItem.title, schedule, 'title');
+      const existing = findItemConflict(newItem.title, schedule, 'title', {
+        category: newItem.category,
+        time: newItem.time
+      });
       if (existing) {
         if (newItem.hasProductsToAdd) {
           directMerges.push({
@@ -1912,8 +2024,19 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
                                   ? (draft.stepIndex === null ? '' : String(draft.stepIndex))
                                   : (autoStep !== null ? String(autoStep) : '');
 
+                                const newBlockCat = inferScheduleCategoryFromTime(sch.time || '08:00 AM', sch.category);
+                                const catLabelMap = { morning: '🌅 Mañana', afternoon: '☀️ Tarde', night: '🌙 Noche' };
+
                                 return (
                                   <div key={schIdx} className="bg-[#171a24] border border-slate-800 rounded-xl p-3 space-y-2.5">
+                                    {targetBlockId === '__new__' && (
+                                      <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+                                        <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-bold">
+                                          ✨ Nuevo bloque • {sch.time || '08:00 AM'} ({catLabelMap[newBlockCat] || '🌅 Mañana'})
+                                        </span>
+                                        <span className="text-slate-300 font-semibold truncate">{sch.title}</span>
+                                      </div>
+                                    )}
                                     {/* Target Routine Block + Optional Step Picker */}
                                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                                       <div className={blockSteps.length >= 2 ? 'sm:col-span-7' : 'sm:col-span-12'}>
