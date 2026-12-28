@@ -2468,35 +2468,66 @@ Haz clic en el botón **"🐕 Agregar a Guía de Mona"** a continuación para in
     };
   }
 
-  // General lifestyle parser fallback
+  // Coffee / Milk / Sugar-free Beverage Q&A fallback
+  if (/(caf[eé]|capuc?chino|capuchino|latte|americano|espresso|expreso).*(leche|almendra|avena|soya|coco|az[uú]car|amarg|sabor)|(leche\s+de\s+almendra).*(caf[eé]|amarg|sabor)/i.test(userText)) {
+    return {
+      isGenericFallback: false,
+      replyText: `### ☕ Cómo lograr un Capuchino delicioso con leche vegetal (sin amargarlo ni agregar azúcar)
+
+Lo que te pasa con la **leche de almendra** es súper común y tiene explicación química (no es tu café): las almendras contienen **taninos** y la leche de almendra comercial es muy baja en grasa/proteína; al entrar en contacto con el **calor alto y la acidez del espresso**, sus proteínas se cortan ligeramente y **acentúan el amargor y un regusto acuoso/terroso**.
+
+Aquí tienes las mejores formas de resolverlo **sin agregar azúcar**:
+
+1. **🔄 Cambia el tipo de leche vegetal (la diferencia más grande):**
+   - **Leche de Avena *Barista* sin azúcar añadida** (ej. *Oatly Barista*, *Silk Avena Barista*, *Califia Barista*): Es la más neutra y cremosa; por sus carbohidratos naturales de la avena aporta un **dulzor sutil sin azúcar añadida** y espuma espectacular.
+   - **Leche de Soya sin azúcar (*Barista* o natural):** Tiene más proteína que la de almendra, así que **neutraliza la acidez del café** casi igual que la leche de vaca y da cuerpo sedoso sin amargar.
+   - **Leche de Coco sin azúcar (de cartón, ligera) o mezcla Coco + Almendra:** Aporta notas cremosas y ligeramente dulces por naturaleza que suavizan el tueste.
+   - **Leche de vaca deslactosada light/entera** (si toleras lácteos): Al descomponerse la lactosa en glucosa + galactosa, **sabe naturalmente más dulce sin tener azúcar añadida** y jamás amarga el capuchino.
+
+2. **🌡️ Controla la temperatura (truco de barista):**
+   - **Nunca hiervas la leche vegetal** ni la viertas en café hirviendo. Caliéntala solo a **55–60 °C** (tibia-caliente, cuando puedas tocar la jarra 2 segundos). Si pasa de 65 °C, la almendra se corta y se amarga de inmediato.
+   - **Truco del orden:** Agrega primero un chorrito de leche tibia al espresso para bajar la acidez, y luego el resto de la espuma.
+
+3. **✨ Potenciadores naturales sin azúcar ni calorías:**
+   - **Una pizca diminuta de sal** (literal 2–3 granitos) en el café antes de la leche: la sal bloquea los receptores de amargor en la lengua y hace que el café sepa más redondo y suave.
+   - **Canela Ceilán** (en el filtro al colar o espolvoreada) o **2 gotas de extracto puro de vainilla sin azúcar** o **cardamomo**: engañan al paladar percibiendo dulzor aromático sin glucosa.
+
+4. **☕ Revisa el tueste del café:**
+   - Para capuchino con leche vegetal, elige un café de **tueste medio** (notas a chocolate/avellana, baja acidez) en lugar de tueste muy oscuro (amargo) o muy claro (ácido, que corta la leche de almendra).
+
+---
+Si quieres probar alguna alternativa de leche en tu próximo súper, puedes agregarlas como **🧪 Por probar** en tu Comparador de Compras aquí abajo:`,
+      actions: {
+        productComparison: null,
+        products: [
+          { name: 'Leche de Avena Barista Sin Azúcar', category: 'Despensa', repurchaseVerdict: 'maybe', notes: 'Cremosa, espuma bien y suaviza el capuchino sin amargar ni agregar azúcar.' },
+          { name: 'Leche de Soya Sin Azúcar (Natural / Barista)', category: 'Despensa', repurchaseVerdict: 'maybe', notes: 'Alta en proteína; neutraliza la acidez del café y da cuerpo sin amargar.' },
+          { name: 'Extracto Puro de Vainilla Sin Azúcar / Canela Ceilán', category: 'Despensa', repurchaseVerdict: 'maybe', notes: 'Aporta sensación dulce aromática natural al café sin azúcar.' }
+        ],
+        selfCare: [],
+        timers: [],
+        schedule: [],
+        petGuide: []
+      }
+    };
+  }
+
+  // Honest general fallback — NEVER fabricate fake Skincare products, timers or self-care cards!
   return {
-    replyText: `### 🤖 Asistente AURA Copilot
+    isGenericFallback: true,
+    replyText: `### ⚠️ No pude conectar con la IA de Gemini para responder esta consulta libre
 
-He procesado tu solicitud de estilo de vida: **"${userText}"**.
+Recibí tu pregunta: **"${userText}"**, pero en este momento AURA Copilot está operando en **modo local sin conexión a Gemini**, por lo que solo puede resolver comandos estructurados predefinidos (rutinas de skincare, higiene oral, comparación de productos o guía de Mona).
 
-Aquí tienes el desglose estratégico de acciones para incorporar en tu sistema:
-- **Compras recomendadas:** Insumos y productos necesarios para la ejecución.
-- **Autocuidado periódico:** Frecuencias no diarias programadas.
-- **Temporizadores:** Minutos de aplicación listos para activar.
-
-Haz clic en los botones de abajo para agregar cada elemento a su módulo correspondiente.`,
+**¿Cómo solucionarlo para que responda cualquier consulta abierta?**
+1. Ve a la pestaña **☁️ Sync / Configuración** y verifica que tu **Gemini API Key** esté pegada correctamente y sin espacios extra.
+2. Si ya tienes clave configurada, puede que haya alcanzado temporalmente su límite gratuito de solicitudes (**error 429**) o necesite renovarse en Google AI Studio.
+3. En cuanto esté activa, vuelve a enviar esta misma pregunta y te daré una respuesta conversacional completa y personalizada.`,
     actions: {
-      products: [
-        { name: 'Insumo sugerido para: ' + userText.slice(0, 30), category: 'Skincare', notes: 'Recomendado por AURA Copilot.' }
-      ],
-      selfCare: [
-        {
-          title: 'Sesión periódica: ' + userText.slice(0, 35),
-          frequency: 'custom',
-          daysInterval: 3,
-          category: 'skincare',
-          notes: 'Protocolo de autocuidado periódico.',
-          protocol: 'Realizar cada 3 días según recomendaciones.'
-        }
-      ],
-      timers: [
-        { name: 'Temporizador AURA (' + userText.slice(0, 20) + ')', durationSeconds: 600, category: 'custom', description: '10 minutos de enfoque o tratamiento.' }
-      ],
+      productComparison: null,
+      products: [],
+      selfCare: [],
+      timers: [],
       schedule: [],
       petGuide: []
     }
@@ -2505,18 +2536,25 @@ Haz clic en los botones de abajo para agregar cada elemento a su módulo corresp
 
 /**
  * Intelligent Routine & Lifestyle Parser using Google Gemini
- * Analyzes complex routines, advice or text and returns a conversational explanation
- * alongside structured actionable items (products, self care cadences, timers, schedule blocks, petGuide recommendations).
+ * Analyzes complex routines, advice, free-form questions or text and returns a conversational explanation
+ * alongside structured actionable items ONLY when relevant (products, self care cadences, timers, schedule blocks, petGuide recommendations).
  * 
  * @param {string} userMessage - Text or routine pasted by user
  * @param {Array} history - Previous chat messages
  * @param {string} apiKey - Gemini API key
- * @returns {Promise<{ replyText: string, actions: { products: Array, selfCare: Array, timers: Array, schedule: Array, petGuide: Array } }>}
+ * @returns {Promise<{ replyText: string, actions: { products: Array, selfCare: Array, timers: Array, schedule: Array, petGuide: Array }, meta?: Object }>}
  */
 export const parseRoutineWithCopilot = async (userMessage, history = [], apiKey = '', context = {}) => {
   const fallbackResult = generateFallbackCopilotResponse(userMessage, context);
   if (!apiKey || !apiKey.trim()) {
-    return fallbackResult;
+    return {
+      ...fallbackResult,
+      meta: {
+        usedFallback: true,
+        reason: 'missing_key',
+        isGenericFallback: Boolean(fallbackResult.isGenericFallback)
+      }
+    };
   }
 
   const currentScheduleSummary = Array.isArray(context?.schedule) && context.schedule.length > 0
@@ -2537,29 +2575,40 @@ export const parseRoutineWithCopilot = async (userMessage, history = [], apiKey 
         .join('\n')
     : '- Playera de Evangelion Eva-01 (tops | Negro)\n- Pantalón Cargo Tiro Alto (bottoms | Negro)\n- Blazer Estructurado Joya (outerwear | Verde Esmeralda)\n- Leggings de Compresión Gruesos (bottoms | Gris Oscuro)\n- Sudadera Oversize Gris con Forro Satén (outerwear | Gris)\n- Tenis Blancos Limpios (footwear | Blanco)\n- Scrunchie de Satén (accessories | Rosa Palo)';
 
-  const prompt = `
-Eres AURA Copilot, el asistente de inteligencia artificial élite de AURA Nexus para Estilo de Vida, Asesoría de Imagen & Armario Virtual (blusas, playeras, outfits, corsetería/brasieres y peinados), Belleza, Skincare, Tricología, Ergonomía, Productividad, Organización Personal y Cuidado de Mascotas (especialmente Mona, una perrita Pastor Alemán senior de 12 años con displasia de cadera bilateral).
+  const recentHistorySummary = Array.isArray(history) && history.length > 0
+    ? history
+        .filter(m => m && m.id !== 'msg-welcome' && m.text)
+        .slice(-6)
+        .map(m => `${m.sender === 'user' ? 'Usuaria' : 'AURA Copilot'}: ${String(m.text).slice(0, 350)}`)
+        .join('\n')
+    : '';
 
-La usuaria te ha enviado el siguiente mensaje, foto de prenda/outfit, foto de producto, producto nuevo o rutina para analizar y estructurar:
+  const prompt = `
+Eres AURA Copilot, el asistente de inteligencia artificial élite de AURA Nexus para Estilo de Vida Integral: Nutrición, Café y Bebidas Saludables, Cocina Práctica, Asesoría de Imagen & Armario Virtual (blusas, playeras, outfits, corsetería/brasieres y peinados), Belleza, Skincare, Tricología, Ergonomía, Productividad, Organización Personal y Cuidado de Mascotas (especialmente Mona, una perrita Pastor Alemán senior de 12 años con displasia de cadera bilateral).
+${recentHistorySummary ? `\nHISTORIAL RECIENTE DE LA CONVERSACIÓN:\n${recentHistorySummary}\n` : ''}
+La usuaria te ha enviado el siguiente mensaje, pregunta, foto de prenda/outfit, foto de producto, producto nuevo o rutina:
 "${userMessage}"
 
-RUTINA DIARIA ACTUAL DE LA USUARIA (para que sepas qué pasos y productos ya usa y a qué hora):
+RUTINA DIARIA ACTUAL DE LA USUARIA (útil solo si su consulta involucra horarios o productos de rutina):
 ${currentScheduleSummary}
 
 INVENTARIO / PRODUCTOS ACTUALES DE LA USUARIA:
 ${currentHouseholdSummary}
 
-PRENDAS EN EL ARMARIO ACTUAL DE LA USUARIA (para combinar con lo que ya tiene):
+PRENDAS EN EL ARMARIO ACTUAL DE LA USUARIA (útil solo si su consulta involucra ropa u outfits):
 ${currentWardrobeSummary}
 
 Tu tarea es doble:
-1. "replyText": Escribe una respuesta conversacional, empática, elegante y profesional en Markdown (en español).
+1. "replyText": Escribe una respuesta conversacional, empática, experta, práctica y directa en Markdown (en español) que responda EXACTAMENTE a lo que la usuaria preguntó.
+   - **SI LA USUARIA HACE UNA PREGUNTA CONVERSACIONAL, DUDA DE NUTRICIÓN, CAFÉ/BEBIDAS, COCINA, SUSTITUTOS DE ALIMENTOS O CONSEJO GENERAL DE ESTILO DE VIDA** (ej. cómo evitar que la leche de almendra amargue un capuchino sin agregar azúcar, alternativas saludables, consejos prácticos del día a día):
+     - Responde de forma clara, profunda, con el porqué real y soluciones concretas accionables (trucos prácticos, alternativas reales, tips de preparación).
+     - **REGLA CRÍTICA DE ACCIONES:** NO inventes ni fuerces acciones de skincare, temporizadores ni autocuidado periódico cuando la pregunta es conversacional o de alimentos/bebidas. Deja "selfCare": [], "timers": [], "schedule": [], "petGuide": [] y "productComparison": null vacíos. En "products", agrega ÚNICAMENTE productos reales y específicos que le recomiendes probar/comprar (con su categoría correcta, por ejemplo "Despensa" para alimentos/leches/café — NUNCA "Skincare"), o déjalo vacío [] si no aplica.
    - **SI LA USUARIA SUBE O PREGUNTA POR UNA PRENDA (BLUSA, PLAYERA, PANTALÓN, BLAZER), ROPA INTERIOR / BRASIER, PEINADO U OUTFIT**:
      a) **👙 Qué Brasier y Ropa Interior usar vs. Qué EVITAR**: Dale recomendaciones específicas según el escote, tela y color (ej. para blusa con escote en V usar Bra corte Plunge en tono Nude/Piel y **NUNCA usar brasier deportivo / sports bra** porque aplana el busto y se asoman los tirantes/puente en la V; para blusas o playeras blancas/claras usar bra color Nude/Piel sin costuras y evitar bra blanco o encaje con relieve).
      b) **💇‍♀️ Qué Peinado ("peinado") le queda mejor y cuál evitar**: Recomiéndale el peinado ideal según el cuello/escote de la playera, blusa u outfit (ej. escote en V → semi-recogido con ondas suaves despejando clavículas; cuello redondo/cerrado o hoodie → coleta media-alta o chongo pulido con su Scrunchie de satén para alargar el cuello; con blazer → semi-recogido pulido o low bun) y qué peinado evitar.
      c) **👚 Con qué prendas de SU ARMARIO ACTUAL combinarla + Sugerencia de compra**: Menciona por nombre exacto las prendas de la lista "PRENDAS EN EL ARMARIO ACTUAL DE LA USUARIA" con las que mejor combina, y si le sugieres comprar alguna prenda (ej. una blusa con escote en V), recuérdale con qué bra usarla y qué evitar.
      d) **💡 Cómo mejorar el uso de esa prenda y 🚫 qué EVITAR cuando la use**: Tips prácticos de estilismo (fajado francés, proporción de tercios, largo de mangas) y errores específicos a evitar.
-   - Si la usuaria pregunta, sube o menciona UN PRODUCTO NUEVO (ej. protector solar para el cabello, sérum, crema, shampoo, aceite, spray térmico, suplemento) o DOS PRODUCTOS SIMILARES/SUPLEMENTARIOS (ej. Terssura crema corporal y Nivea crema corporal, o dos shampoos, dos limpiadores, dos cremas hidratantes):
+   - Si la usuaria pregunta, sube o menciona UN PRODUCTO NUEVO DE RUTINA (ej. protector solar para el cabello, sérum, crema, shampoo, aceite, spray térmico, suplemento) o DOS PRODUCTOS SIMILARES/SUPLEMENTARIOS (ej. Terssura crema corporal y Nivea crema corporal, o dos shampoos, dos limpiadores, dos cremas hidratantes):
      a) **Cómo agregarlo a su rutina**: Dinos con precisión en qué bloque existente de su rutina diaria (hora y título EXACTO de la lista "RUTINA DIARIA ACTUAL") y en qué orden/paso exacto aplicarlo. Diferencia claramente entre productos para el **cabello** (ej. protector solar capilar o termoprotector va en el paso de Cabello y NO sustituye al protector solar facial) vs productos faciales o corporales. SIEMPRE incluye tanto "actions.schedule" (con "productsToAdd") como "actions.products" para que pueda elegir su estado (owned, to_buy, to_try o never) y agregarlo con 1 clic.
      b) **Evaluación de Traslape (¿Esperar a terminar el actual o Alternar?)**:
         - **CASO A ("wait_until_finished" - ⏳ Esperar a que se termine el actual)**: Si el producto cumple la misma función diaria que otro que ya tiene abierto (ej. tener crema corporal Terssura y crema corporal Nivea, dos limpiadores faciales diarios, dos bloqueadores diarios, dos pastas dentales) y usar los dos al mismo tiempo NO le da ningún beneficio real extra, dile explícitamente: **"⏳ Espera a que se termine [Producto A] antes de empezar [Producto B]"** para evitar oxidación de activos, desperdicio y saturación.
@@ -2570,117 +2619,66 @@ Tu tarea es doble:
      - DEBES devolver **UN bloque separado en "actions.schedule" por cada momento del día** (por ejemplo para higiene oral después de cada comida: uno a las "09:15 AM" con "category": "morning" para después del desayuno, uno a las "03:00 PM" con "category": "afternoon" para después de la comida, y uno a las "09:45 PM" con "category": "night" para después de la cena), cada uno con "routineStatus": "active", "isRoutine": true y sus "productsToAdd".
    - Si habla de Mona o mascotas, ofrece pautas clínicas fundamentadas, dosis seguras y nombres comerciales de primera línea.
 
-2. "actions": Extrae de forma estructurada todos los elementos accionables para que la aplicación los agregue con un solo clic.
-   - Si detectaste que el producto compite o se alterna con otro producto (ya sea que la usuaria mencionó dos productos como Terssura vs Nivea, o que el producto nuevo cumple la misma función que uno de su Rutina/Inventario como shampoo, crema corporal, limpiador, crema facial, etc.), DEBES incluir el objeto "productComparison" dentro de "actions". Si no compite con ninguno, pon "productComparison": null.
+2. "actions": Extrae SOLO los elementos accionables que genuinamente apliquen a esta consulta. Si algún módulo NO aplica (por ejemplo, timers, selfCare o schedule en una pregunta de café o cocina), devuelve su array vacío [] y "productComparison": null.
 
-Para los bloques de "schedule", utiliza SIEMPRE el formato de hora de 12 horas con AM/PM (ej. "09:30 PM", "08:15 AM", "02:00 PM") e incluye SIEMPRE una descripción detallada en el campo "desc" con los pasos, precauciones, si queda en espera hasta terminar el actual, o el esquema de alternancia.
+Para los bloques de "schedule" (solo cuando apliquen), utiliza SIEMPRE el formato de hora de 12 horas con AM/PM (ej. "09:30 PM", "08:15 AM", "02:00 PM") e incluye una descripción detallada en el campo "desc".
 
-Responde EXCLUSIVAMENTE con un JSON válido con esta estructura exacta:
+Responde EXCLUSIVAMENTE con un JSON válido con esta estructura exacta (deja los arrays vacíos [] y productComparison en null cuando no apliquen):
 
 {
-  "replyText": "Respuesta en markdown con explicaciones claras, cómo integrarlo a la rutina, si esperar a terminar el actual o alternar, y cuál es mejor para conservar y comprar la próxima vez...",
+  "replyText": "Respuesta en markdown clara, directa, experta y útil para la pregunta exacta de la usuaria...",
   "actions": {
-    "productComparison": {
-      "strategy": "wait_until_finished" | "alternate",
-      "strategyBadge": "⏳ Esperar a que se termine el actual" | "🔄 Sí conviene alternar",
-      "categoryLabel": "Hidratación Corporal" | "Cuidado Capilar (Shampoo)" | "Limpieza Facial" | "Activos Nocturnos",
-      "currentProduct": "Nombre del producto actual / 1",
-      "newProduct": "Nombre del producto suplementario / 2",
-      "targetRoutineTime": "08:15 AM",
-      "targetRoutineTitle": "Secado y cuidado corporal",
-      "whyStrategy": "Explicación clara de por qué esperar a que se termine el actual sin usar ambos a la vez, o por qué sí conviene alternarlos",
-      "comparisonAnalysis": "Comparativa directa de fórmulas, ingredientes y beneficios entre ambos productos",
-      "winnerProduct": {
-        "name": "Nombre del producto ganador para conservar y volver a comprar",
-        "verdict": "yes",
-        "reason": "Por qué este producto es superior para conservar y recomprar la próxima vez"
-      },
-      "loserProduct": {
-        "name": "Nombre del otro producto",
-        "verdict": "no" | "yes",
-        "reason": "Por qué terminar este envase y no volver a comprarlo (o conservar en rotación si es alternancia)"
-      },
-      "repurchaseRecommendation": "Resumen directo de cuál comprar la próxima vez"
-    },
-    "products": [
-      {
-        "name": "Nombre completo del producto",
-        "category": "Skincare" | "Cabello" | "Dental" | "Higiene" | "Suplementos" | "Despensa" | "Limpieza" | "Otros",
-        "repurchaseVerdict": "yes" | "need_to_buy" | "maybe" | "no",
-        "notes": "Para qué sirve, si queda en espera o cuál conservar para próxima compra"
-      }
-    ],
-    "selfCare": [
-      {
-        "title": "Nombre de la actividad de autocuidado periódico",
-        "frequency": "daily" | "weekly" | "biweekly" | "monthly" | "bimonthly" | "custom",
-        "daysInterval": 2,
-        "category": "skincare" | "health" | "body" | "hair" | "general",
-        "notes": "Instrucciones de uso o precauciones",
-        "protocol": "Especificación de cadencia"
-      }
-    ],
-    "timers": [
-      {
-        "name": "Nombre del temporizador",
-        "durationSeconds": 720,
-        "category": "skincare" | "health" | "custom",
-        "description": "Tiempo exacto recomendado"
-      }
-    ],
-    "schedule": [
-      {
-        "time": "08:15 AM",
-        "category": "morning" | "afternoon" | "night",
-        "title": "Título del bloque (usa el título exacto del bloque existente si se integra a uno de su rutina actual, o un título claro si es un hábito nuevo)",
-        "desc": "Descripción detallada integrando el producto o los pasos exactos del hábito",
-        "tag": "beauty" | "routine" | "wellness" | "work",
-        "isRoutine": true,
-        "routineStatus": "active" | "idea",
-        "productsToAdd": [
-          { "name": "Nombre del producto", "status": "owned" | "to_buy" | "to_try" | "never" }
-        ]
-      }
-    ],
-    "petGuide": [
-      {
-        "title": "Nombre de la recomendación",
-        "category": "vitamins" | "gear" | "nutrition" | "biomechanics" | "care",
-        "icon": "💊" | "🦽" | "🥩" | "🦴" | "🐾",
-        "content": "Detalles completos, marcas recomendadas, dosis o instrucciones de uso para Mona"
-      }
-    ]
+    "productComparison": null,
+    "products": [],
+    "selfCare": [],
+    "timers": [],
+    "schedule": [],
+    "petGuide": []
   }
 }
+
+Esquema opcional de cada campo dentro de "actions" SOLO cuando sí aplique incluir elementos:
+- productComparison (o null): { "strategy": "wait_until_finished" | "alternate", "strategyBadge": "...", "categoryLabel": "...", "currentProduct": "...", "newProduct": "...", "targetRoutineTime": "08:15 AM", "targetRoutineTitle": "...", "whyStrategy": "...", "comparisonAnalysis": "...", "winnerProduct": { "name": "...", "verdict": "yes", "reason": "..." }, "loserProduct": { "name": "...", "verdict": "no" | "yes", "reason": "..." }, "repurchaseRecommendation": "..." }
+- products[]: { "name": "Nombre real del producto", "category": "Despensa" | "Skincare" | "Cabello" | "Dental" | "Higiene" | "Suplementos" | "Limpieza" | "Otros", "repurchaseVerdict": "yes" | "need_to_buy" | "maybe" | "no", "notes": "Para qué sirve" }
+- selfCare[]: { "title": "...", "frequency": "daily" | "weekly" | "biweekly" | "monthly" | "bimonthly" | "custom", "daysInterval": 2, "category": "skincare" | "health" | "body" | "hair" | "general", "notes": "...", "protocol": "..." }
+- timers[]: { "name": "...", "durationSeconds": 720, "category": "skincare" | "health" | "custom", "description": "..." }
+- schedule[]: { "time": "08:15 AM", "category": "morning" | "afternoon" | "night", "title": "...", "desc": "...", "tag": "beauty" | "routine" | "wellness" | "work", "isRoutine": true, "routineStatus": "active" | "idea", "productsToAdd": [{ "name": "...", "status": "owned" | "to_buy" | "to_try" | "never" }] }
+- petGuide[]: { "title": "...", "category": "vitamins" | "gear" | "nutrition" | "biomechanics" | "care", "icon": "💊" | "🦽" | "🥩" | "🦴" | "🐾", "content": "..." }
 `;
 
-  const models = ['gemini-flash-latest', 'gemini-3.5-flash', 'gemini-flash-lite-latest'];
+  const models = [
+    'gemini-2.5-flash',
+    'gemini-flash-latest',
+    'gemini-2.0-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-flash-lite-latest'
+  ];
+
+  const requestParts = [{ text: prompt }];
+  if (context?.imageAttachment?.base64) {
+    const cleanBase64 = context.imageAttachment.base64.includes('base64,')
+      ? context.imageAttachment.base64.split('base64,')[1]
+      : context.imageAttachment.base64;
+    requestParts.push({
+      inline_data: {
+        mime_type: context.imageAttachment.mimeType || 'image/jpeg',
+        data: cleanBase64
+      }
+    });
+  }
+
+  let lastErrorReason = 'network_or_model_error';
+  let lastErrorDetail = '';
+  let lastRawTextReply = '';
 
   for (const model of models) {
     try {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey.trim()}`;
-      const requestParts = [{ text: prompt }];
-      if (context?.imageAttachment?.base64) {
-        const cleanBase64 = context.imageAttachment.base64.includes('base64,')
-          ? context.imageAttachment.base64.split('base64,')[1]
-          : context.imageAttachment.base64;
-        requestParts.push({
-          inline_data: {
-            mime_type: context.imageAttachment.mimeType || 'image/jpeg',
-            data: cleanBase64
-          }
-        });
-      }
-
       const payload = {
-        contents: [
-          {
-            parts: requestParts
-          }
-        ],
+        contents: [{ parts: requestParts }],
         generationConfig: {
           response_mime_type: 'application/json',
-          temperature: 0.3
+          temperature: 0.4
         }
       };
 
@@ -2690,7 +2688,23 @@ Responde EXCLUSIVAMENTE con un JSON válido con esta estructura exacta:
         body: JSON.stringify(payload)
       });
 
-      if (!response.ok) continue;
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => '');
+        console.warn(`Copilot model ${model} HTTP ${response.status}:`, errBody.slice(0, 200));
+        if (response.status === 400 || response.status === 401 || response.status === 403) {
+          if (/api[_\s]?key|permission|unauthorized|invalid/i.test(errBody)) {
+            lastErrorReason = 'invalid_key';
+            lastErrorDetail = `HTTP ${response.status}`;
+            break; // No point retrying other models with an invalid key
+          }
+        } else if (response.status === 429) {
+          lastErrorReason = 'quota_exceeded';
+          lastErrorDetail = 'HTTP 429 (límite de cuota)';
+        } else {
+          lastErrorDetail = `HTTP ${response.status}`;
+        }
+        continue;
+      }
 
       const data = await response.json();
       const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -2700,33 +2714,147 @@ Responde EXCLUSIVAMENTE con un JSON válido con esta estructura exacta:
       const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
       if (jsonMatch) cleaned = jsonMatch[0];
 
-      const parsed = JSON.parse(cleaned);
-      if (parsed.replyText) {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(cleaned);
+      } catch (parseErr) {
+        // Save plain text in case the model replied in conversational markdown instead of strict JSON
+        if (rawText.trim().length > 40 && !rawText.trim().startsWith('{')) {
+          lastRawTextReply = rawText.trim();
+        }
+        console.warn(`Copilot JSON parse failed on ${model}:`, parseErr.message);
+        continue;
+      }
+
+      if (parsed && parsed.replyText) {
         const parsedProducts = Array.isArray(parsed.actions?.products) ? parsed.actions.products : [];
         const parsedSchedule = Array.isArray(parsed.actions?.schedule) ? parsed.actions.schedule : [];
+        const hasSpecificFallback = !fallbackResult.isGenericFallback;
+
         const resolvedSchedule =
           parsedSchedule.length > 0
             ? parsedSchedule
-            : (Array.isArray(fallbackResult.actions?.schedule) ? fallbackResult.actions.schedule : []);
+            : (hasSpecificFallback && Array.isArray(fallbackResult.actions?.schedule) ? fallbackResult.actions.schedule : []);
+        const resolvedProducts =
+          parsedProducts.length > 0
+            ? parsedProducts
+            : (hasSpecificFallback && parsedSchedule.length === 0 && Array.isArray(fallbackResult.actions?.products)
+                ? fallbackResult.actions.products
+                : []);
+
         return {
           replyText: parsed.replyText,
           actions: {
-            productComparison: parsed.actions?.productComparison || fallbackResult.actions?.productComparison || null,
-            products: parsedProducts.length > 0 ? parsedProducts : (Array.isArray(fallbackResult.actions?.products) ? fallbackResult.actions.products : []),
+            productComparison: parsed.actions?.productComparison || (hasSpecificFallback ? fallbackResult.actions?.productComparison || null : null),
+            products: resolvedProducts,
             selfCare: Array.isArray(parsed.actions?.selfCare) ? parsed.actions.selfCare : [],
             timers: Array.isArray(parsed.actions?.timers) ? parsed.actions.timers : [],
             schedule: resolvedSchedule,
             petGuide: Array.isArray(parsed.actions?.petGuide) ? parsed.actions.petGuide : []
+          },
+          meta: {
+            usedFallback: false,
+            model
           }
         };
       }
     } catch (err) {
+      lastErrorDetail = err.message || 'Error de red';
       console.warn(`Copilot routine parsing with ${model} failed:`, err.message);
     }
   }
 
-  // Fallback if AI endpoint failed
-  return fallbackResult;
+  // If a model returned a good plain-text answer (just not strict JSON), use it directly!
+  if (lastRawTextReply) {
+    return {
+      replyText: lastRawTextReply,
+      actions: {
+        productComparison: null,
+        products: [],
+        selfCare: [],
+        timers: [],
+        schedule: [],
+        petGuide: []
+      },
+      meta: {
+        usedFallback: false,
+        model: 'gemini-text'
+      }
+    };
+  }
+
+  // Last-resort conversational plain-text Gemini call (without JSON mode) if key isn't invalid/exhausted
+  if (lastErrorReason !== 'invalid_key' && lastErrorReason !== 'quota_exceeded') {
+    for (const model of ['gemini-2.5-flash', 'gemini-flash-latest']) {
+      try {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey.trim()}`;
+        const plainPrompt = `Eres AURA Copilot, asistente experto de estilo de vida, nutrición, café/cocina, skincare, imagen y mascotas. Responde en español en Markdown de forma clara, práctica y útil a:\n\n"${userMessage}"`;
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: plainPrompt }] }],
+            generationConfig: { temperature: 0.5 }
+          })
+        });
+        if (!response.ok) continue;
+        const data = await response.json();
+        const plainReply = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+        if (plainReply) {
+          return {
+            replyText: plainReply,
+            actions: {
+              productComparison: null,
+              products: [],
+              selfCare: [],
+              timers: [],
+              schedule: [],
+              petGuide: []
+            },
+            meta: {
+              usedFallback: false,
+              model
+            }
+          };
+        }
+      } catch (e) {
+        console.warn(`Copilot plain-text retry on ${model} failed:`, e.message);
+      }
+    }
+  }
+
+  // Fallback if AI endpoint failed — attach clear diagnostic reason so user knows why!
+  if (fallbackResult.isGenericFallback) {
+    const reasonTextMap = {
+      invalid_key: 'Tu **Gemini API Key** parece inválida o sin permisos (`401/403`). Revísala o genera una nueva en Google AI Studio y pégala en **☁️ Sync / Configuración**.',
+      quota_exceeded: 'Tu **Gemini API Key** alcanzó temporalmente el límite gratuito de solicitudes (**Error 429**). Espera ~1 minuto e inténtalo de nuevo, o revisa tu cuota en Google AI Studio.',
+      network_or_model_error: `No se pudo conectar con los servidores de Gemini (${lastErrorDetail || 'sin respuesta'}). Verifica tu conexión a internet o intenta nuevamente en unos segundos.`
+    };
+    return {
+      ...fallbackResult,
+      replyText: `### ⚠️ No se pudo obtener respuesta en vivo de Gemini
+
+${reasonTextMap[lastErrorReason] || reasonTextMap.network_or_model_error}
+
+Una vez restablecida la conexión, vuelve a enviar tu consulta (**"${userMessage.slice(0, 120)}${userMessage.length > 120 ? '…' : ''}"**) y te daré una respuesta completa y personalizada.`,
+      meta: {
+        usedFallback: true,
+        reason: lastErrorReason,
+        detail: lastErrorDetail,
+        isGenericFallback: true
+      }
+    };
+  }
+
+  return {
+    ...fallbackResult,
+    meta: {
+      usedFallback: true,
+      reason: lastErrorReason,
+      detail: lastErrorDetail,
+      isGenericFallback: false
+    }
+  };
 };
 
 // ==========================================

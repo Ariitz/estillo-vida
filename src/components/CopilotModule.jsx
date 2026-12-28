@@ -214,6 +214,7 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         text: response.replyText,
         actions: response.actions,
+        meta: response.meta || null,
         executedActions: {
           productComparison: false,
           products: false,
@@ -224,7 +225,15 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
       };
 
       setMessages(prev => [...prev, botMsg]);
-      showToast('success', 'Análisis Listo', 'Se evaluó cómo integrarlo, si esperar o alternar y cuál volver a comprar.');
+      if (response.meta?.usedFallback && response.meta?.reason === 'missing_key') {
+        showToast('warning', 'Modo local (Sin API Key)', 'Configura tu Gemini API Key en Sync para respuestas completas con IA.');
+      } else if (response.meta?.usedFallback && response.meta?.reason === 'invalid_key') {
+        showToast('error', 'API Key de Gemini inválida', 'Revisa tu clave en la pestaña Sync / Configuración.');
+      } else if (response.meta?.usedFallback && response.meta?.reason === 'quota_exceeded') {
+        showToast('warning', 'Cuota de Gemini agotada', 'Límite temporal (429) alcanzado; espera unos segundos e intenta de nuevo.');
+      } else {
+        showToast('success', 'Respuesta Lista', 'AURA Copilot respondió tu consulta.');
+      }
     } catch (err) {
       console.error("Copilot error:", err);
       showToast('error', 'Error de Asistente', err.message || 'No se pudo procesar tu mensaje.');
@@ -1472,17 +1481,29 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
             <Sparkles className="w-5 h-5 animate-pulse" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base sm:text-lg font-black text-slate-100 font-outfit">
                 AURA Copilot & Conversor de Rutinas IA
               </h2>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                Gemini 2.0
-              </span>
+              {geminiApiKey && geminiApiKey.trim() ? (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                  IA Gemini Activa
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setActiveModule && setActiveModule('sync')}
+                  className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 flex items-center gap-1 cursor-pointer transition-colors"
+                  title="Configura tu clave de Gemini en Sync para habilitar respuestas inteligentes completas"
+                >
+                  <AlertTriangle className="w-3 h-3" />
+                  Sin API Key (Configurar)
+                </button>
+              )}
             </div>
             <p className="text-xs text-slate-400">
-              Pega cualquier texto, protocolo o rutina y la IA extraerá compras, frecuencias y temporizadores.
+              Pregúntame cualquier duda de nutrición, café, estilo de vida, outfits, skincare o pega una rutina para integrarla a tus módulos.
             </p>
           </div>
         </div>
@@ -1642,7 +1663,20 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
                   }`}
                 >
                   <div className="flex items-center justify-between gap-4 border-b border-slate-800/60 pb-2 text-[10px] text-slate-400">
-                    <span className="font-bold">{isBot ? 'AURA Copilot' : 'Tú'}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold">{isBot ? 'AURA Copilot' : 'Tú'}</span>
+                      {isBot && msg.meta && (
+                        msg.meta.usedFallback ? (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 font-semibold text-[9px]">
+                            ⚡ Modo local
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-semibold text-[9px]">
+                            🤖 Gemini IA
+                          </span>
+                        )
+                      )}
+                    </div>
                     <span>{msg.timestamp}</span>
                   </div>
 
@@ -1913,18 +1947,22 @@ Prueba pegando una rutina o haz clic en cualquiera de las sugerencias rápidas a
                         </div>
                       )}
 
-                      {/* 4. Interactive Schedule & Product Status Integrator (always shown if schedule OR products exist!) */}
+                      {/* 4. Interactive Schedule & Product Status Integrator (shown for schedule blocks OR routine-category products) */}
                       {(() => {
                         const rawScheduleArr = Array.isArray(msg.actions?.schedule) ? msg.actions.schedule : [];
                         const rawProductsArr = Array.isArray(msg.actions?.products) ? msg.actions.products : [];
+                        const routineProductCategories = new Set(['skincare', 'cabello', 'higiene', 'dental', 'suplementos']);
+                        const routineOnlyProducts = rawProductsArr.filter(p =>
+                          p && p.name && routineProductCategories.has(String(p.category || '').toLowerCase().trim())
+                        );
                         const baseScheduleList = rawScheduleArr.length > 0
                           ? rawScheduleArr
-                          : (rawProductsArr.length > 0 && msg.id !== 'msg-welcome'
+                          : (routineOnlyProducts.length > 0 && msg.id !== 'msg-welcome'
                               ? [{
                                   time: '06:30 AM',
                                   title: 'Rutina Diaria',
-                                  desc: `Integrar ${rawProductsArr.map(p => p.name).filter(Boolean).join(', ')} en tu rutina.`,
-                                  productsToAdd: rawProductsArr.map(p => ({
+                                  desc: `Integrar ${routineOnlyProducts.map(p => p.name).filter(Boolean).join(', ')} en tu rutina.`,
+                                  productsToAdd: routineOnlyProducts.map(p => ({
                                     name: p.name,
                                     status: normalizeRoutineStatusValue(p.repurchaseVerdict || 'to_try')
                                   }))
