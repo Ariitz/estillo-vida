@@ -42,7 +42,7 @@ import {
   Copy,
   ShieldAlert
 } from 'lucide-react';
-import { compressImage, analyzeProductImage, analyzeReceiptImage, isCrypticReceiptProductName, suggestStoresAndEquivalents, suggestPossibleProducts, generateFallbackStoreSuggestions } from '../utils/geminiService';
+import { compressImage, analyzeProductImage, analyzeReceiptImage, analyzePriceTagImage, isCrypticReceiptProductName, suggestStoresAndEquivalents, suggestPossibleProducts, generateFallbackStoreSuggestions } from '../utils/geminiService';
 import { findSimilarity, findSimilarHouseholdItems, findHouseholdSimilarity, normalizeString, matchesFlexibleSearch, scoreHouseholdItemSearch } from '../utils/similarity';
 import { safeNumber, sanitizeHouseholdItem, sanitizeHouseholdList } from '../utils/sanitizers';
 import { getLocalDateString, formatDisplayDate } from '../utils/dateUtils';
@@ -313,16 +313,21 @@ export default function PriceComparatorModule({
   const [inStoreChecker, setInStoreChecker] = useState(null);
   // inStoreChecker shape: { targetItem: Object|null, productName: string, category: string, storeName: string, variety: string, price: string, quantity: string, rating: string, opinion: string, isFavorite: boolean }
 
-  // 4. Receipt / Ticket Scanner State ("Tomar la foto al ticket y en automático sugerir agregar producto o actualizar precio")
+  // 4. Receipt / Ticket & Shelf Price-Tag Photo Scanner State
   const [isReceiptScannerOpen, setIsReceiptScannerOpen] = useState(false);
+  const [receiptScanMode, setReceiptScanMode] = useState('receipt'); // 'receipt' | 'price_tag'
   const [isScanningReceipt, setIsScanningReceipt] = useState(false);
   const [receiptImage, setReceiptImage] = useState('');
   const [receiptStoreName, setReceiptStoreName] = useState('');
+  const [receiptStoreNeedsPrompt, setReceiptStoreNeedsPrompt] = useState(false);
+  const [receiptStoreHint, setReceiptStoreHint] = useState('');
   const [receiptDate, setReceiptDate] = useState(() => getLocalDateString());
   const [receiptSummaryNote, setReceiptSummaryNote] = useState('');
   const [receiptRows, setReceiptRows] = useState([]);
   const [receiptMarkBought, setReceiptMarkBought] = useState(true);
   const receiptFileInputRef = useRef(null);
+  const priceTagFileInputRef = useRef(null);
+  const receiptStoreInputRef = useRef(null);
 
   // 5. Supermarket Shopping List State ("Lista de Súper incluyendo productos a NO comprar para no comprarlos por error")
   const [isShoppingListOpen, setIsShoppingListOpen] = useState(false);
@@ -566,9 +571,13 @@ export default function PriceComparatorModule({
     if (!file) return;
 
     try {
+      setReceiptScanMode('receipt');
+      setReceiptMarkBought(true);
       setIsReceiptScannerOpen(true);
       setIsExploringStores(false);
       setIsStoreVisitOpen(false);
+      setIsShoppingListOpen(false);
+      setIsMissingInStoreOpen(false);
       setIsAddingItem(false);
       setIsScanningReceipt(true);
       showToast('info', '🧾 Leyendo Ticket con IA', 'Extrayendo tienda, productos y comparando contra tus precios registrados...');
@@ -579,8 +588,11 @@ export default function PriceComparatorModule({
       const safeCatalog = sanitizeHouseholdList(householdItems);
       const parsed = await analyzeReceiptImage(base64, mimeType, geminiApiKey, safeCatalog);
 
-      const detectedStore = parsed.storeName || 'Supermercado';
+      const detectedStore = parsed.storeDetected ? String(parsed.storeName || '').trim() : '';
+      const missingStore = !detectedStore;
       setReceiptStoreName(detectedStore);
+      setReceiptStoreNeedsPrompt(missingStore);
+      setReceiptStoreHint(missingStore ? 'No se vio el nombre de la tienda en el ticket. Elígela o escríbela abajo.' : '');
       setReceiptDate(parsed.purchaseDate || getLocalDateString());
       setReceiptSummaryNote(parsed.summaryNote || '');
 
@@ -595,6 +607,7 @@ export default function PriceComparatorModule({
             price: raw.price || '',
             quantity: raw.quantity || 1,
             unitLabel: raw.unitLabel || 'pza',
+            promoNote: '',
             matchedItemId: raw.matchedExistingId || null,
             confidence: raw.confidence || 'medium',
             needsClarification: Boolean(raw.needsClarification),
@@ -616,7 +629,14 @@ export default function PriceComparatorModule({
       const newStoreCount = evaluatedRows.filter(r => r.suggestionType === 'new_store').length;
       const newProdCount = evaluatedRows.filter(r => r.suggestionType === 'new_product').length;
 
-      if (evaluatedRows.length > 0) {
+      if (missingStore) {
+        setTimeout(() => receiptStoreInputRef.current?.focus(), 180);
+        showToast(
+          'warning',
+          '🏪 ¿De qué tienda es este ticket?',
+          `Detecté ${evaluatedRows.length} producto(s), pero no vi el nombre de la tienda. Elígela o escríbela para comparar y guardar.`
+        );
+      } else if (evaluatedRows.length > 0) {
         showToast(
           doubtCount > 0 ? 'warning' : 'success',
           doubtCount > 0 ? `🧾 Ticket de ${detectedStore} — ${doubtCount} duda(s) por confirmar` : `🧾 Ticket de ${detectedStore} Analizado`,
@@ -636,8 +656,100 @@ export default function PriceComparatorModule({
     }
   };
 
+  const handlePriceTagPhotoUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    try {
+      setReceiptScanMode('price_tag');
+      setReceiptMarkBought(false);
+      setIsReceiptScannerOpen(true);
+      setIsExploringStores(false);
+      setIsStoreVisitOpen(false);
+      setIsShoppingListOpen(false);
+      setIsMissingInStoreOpen(false);
+      setIsAddingItem(false);
+      setIsScanningReceipt(true);
+      showToast('info', '🏷️ Leyendo Foto de Precio con IA', 'Detectando producto(s), precio, presentación y tienda...');
+
+      const { dataUrl, base64, mimeType } = await compressImage(file, 1000, 0.8);
+      setReceiptImage(dataUrl);
+
+      const safeCatalog = sanitizeHouseholdList(householdItems);
+      const parsed = await analyzePriceTagImage(base64, mimeType, geminiApiKey, safeCatalog);
+
+      const detectedStore = parsed.storeDetected ? String(parsed.storeName || '').trim() : '';
+      const missingStore = !detectedStore;
+      setReceiptStoreName(detectedStore);
+      setReceiptStoreNeedsPrompt(missingStore);
+      setReceiptStoreHint(parsed.storeHint || (missingStore ? 'No se vio la tienda en la etiqueta del precio.' : ''));
+      setReceiptDate(parsed.purchaseDate || getLocalDateString());
+      setReceiptSummaryNote(parsed.summaryNote || '');
+
+      const evaluatedRows = (parsed.items || []).map((raw, idx) =>
+        evaluateReceiptRow(
+          {
+            id: raw.id || `ptag-${Date.now()}-${idx}`,
+            rawTicketText: raw.rawTicketText || raw.name,
+            name: raw.name || 'Producto',
+            variety: raw.variety || '',
+            category: raw.category || 'Despensa',
+            price: raw.price || '',
+            quantity: raw.quantity || 1,
+            unitLabel: raw.unitLabel || 'pza',
+            promoNote: raw.promoNote || '',
+            matchedItemId: raw.matchedExistingId || null,
+            confidence: raw.confidence || 'medium',
+            needsClarification: Boolean(raw.needsClarification),
+            clarificationQuestion: raw.clarificationQuestion || '',
+            possibleInterpretations: Array.isArray(raw.possibleInterpretations) ? raw.possibleInterpretations : [],
+            userConfirmed: false
+          },
+          detectedStore,
+          safeCatalog
+        )
+      );
+
+      evaluatedRows.sort((a, b) => (b.needsClarification ? 1 : 0) - (a.needsClarification ? 1 : 0));
+      setReceiptRows(evaluatedRows);
+
+      const doubtCount = evaluatedRows.filter(r => r.needsClarification).length;
+      const changedCount = evaluatedRows.filter(r => r.suggestionType === 'price_changed').length;
+      const newStoreCount = evaluatedRows.filter(r => r.suggestionType === 'new_store').length;
+      const newProdCount = evaluatedRows.filter(r => r.suggestionType === 'new_product').length;
+
+      if (missingStore) {
+        setTimeout(() => receiptStoreInputRef.current?.focus(), 180);
+        showToast(
+          'warning',
+          '🏪 ¿En qué tienda tomaste esta foto?',
+          evaluatedRows.length > 0
+            ? `Leí ${evaluatedRows.length} precio(s), pero no se ve la tienda en la foto. Elige o escribe la tienda para agregarlo.`
+            : 'No se vio la tienda en la foto. Elige la tienda y agrega el precio manualmente abajo.'
+        );
+      } else if (evaluatedRows.length > 0) {
+        showToast(
+          doubtCount > 0 ? 'warning' : 'success',
+          `🏷️ Precio(s) de ${detectedStore} detectado(s)`,
+          `${changedCount} precio(s) actualizado(s), ${newStoreCount} nueva(s) tienda(s) y ${newProdCount} producto(s) nuevo(s) listo(s) para agregar.`
+        );
+      } else {
+        showToast('info', 'Foto de Precio Cargada', parsed.summaryNote || 'Puedes añadir el producto y precio manualmente abajo.');
+      }
+    } catch (err) {
+      console.error('Price tag scan error:', err);
+      showToast('error', 'Error al Leer Foto de Precio', err.message || 'No se pudo procesar la imagen.');
+    } finally {
+      setIsScanningReceipt(false);
+      e.target.value = '';
+    }
+  };
+
   const handleUpdateReceiptStoreName = (nextStore) => {
     setReceiptStoreName(nextStore);
+    if (String(nextStore || '').trim().length >= 2) {
+      setReceiptStoreNeedsPrompt(false);
+    }
     const safeCatalog = sanitizeHouseholdList(householdItems);
     setReceiptRows(prev =>
       prev.map(row => evaluateReceiptRow({ ...row, selected: row.needsClarification ? false : undefined }, nextStore, safeCatalog))
@@ -741,8 +853,15 @@ export default function PriceComparatorModule({
       return;
     }
 
-    const cleanStore = String(receiptStoreName || '').trim() || 'Supermercado';
+    const cleanStore = String(receiptStoreName || '').trim();
+    if (!cleanStore) {
+      setReceiptStoreNeedsPrompt(true);
+      setTimeout(() => receiptStoreInputRef.current?.focus(), 60);
+      showToast('warning', '🏪 ¿De qué tienda es este precio?', 'Primero elige o escribe la tienda arriba para guardar este precio.');
+      return;
+    }
     const normStore = cleanStore.toLowerCase();
+    const sourceLabel = receiptScanMode === 'price_tag' ? 'foto de precio' : 'ticket';
     const targetDate = receiptDate || getLocalDateString();
     const q = Math.max(1, safeNumber(row.quantity, 1));
     const varStr = String(row.variety || '').trim();
@@ -808,9 +927,12 @@ export default function PriceComparatorModule({
           subproducts: varStr ? [varStr] : [],
           preferredStore: cleanStore,
           repurchaseVerdict: 'yes',
-          notes: row.rawTicketText && row.rawTicketText !== cleanName
-            ? `Agregado desde ticket de ${cleanStore} (${row.rawTicketText}).`
-            : `Agregado desde ticket de ${cleanStore}.`
+          notes: [
+            row.promoNote ? `🏷️ ${row.promoNote}` : '',
+            row.rawTicketText && row.rawTicketText !== cleanName
+              ? `Agregado desde ${sourceLabel} de ${cleanStore} (${row.rawTicketText}).`
+              : `Agregado desde ${sourceLabel} de ${cleanStore}.`
+          ].filter(Boolean).join(' • ')
         });
         if (created) {
           nextList = [created, ...nextList];
@@ -827,7 +949,7 @@ export default function PriceComparatorModule({
     });
 
     setReceiptRows(prev => prev.filter(r => r.id !== row.id));
-    showToast('success', '✅ Guardado del Ticket', `"${cleanName}" (${actionLabel}).`);
+    showToast('success', receiptScanMode === 'price_tag' ? '🏷️ Precio Guardado' : '✅ Guardado del Ticket', `"${cleanName}" (${actionLabel}).`);
   };
 
   const handleApplyReceiptSuggestions = () => {
@@ -851,8 +973,15 @@ export default function PriceComparatorModule({
 
     const remainingDoubts = receiptRows.filter(r => r.needsClarification);
 
-    const cleanStore = String(receiptStoreName || '').trim() || 'Supermercado';
+    const cleanStore = String(receiptStoreName || '').trim();
+    if (!cleanStore) {
+      setReceiptStoreNeedsPrompt(true);
+      setTimeout(() => receiptStoreInputRef.current?.focus(), 60);
+      showToast('warning', '🏪 ¿De qué tienda es este precio?', 'Primero elige o escribe la tienda arriba para guardar este precio.');
+      return;
+    }
     const normStore = cleanStore.toLowerCase();
+    const sourceLabel = receiptScanMode === 'price_tag' ? 'foto de precio' : 'ticket';
     const targetDate = receiptDate || getLocalDateString();
 
     let updatedPricesCount = 0;
@@ -930,9 +1059,12 @@ export default function PriceComparatorModule({
           subproducts: varStr ? [varStr] : [],
           preferredStore: cleanStore,
           repurchaseVerdict: 'yes',
-          notes: row.rawTicketText && row.rawTicketText !== row.name
-            ? `Agregado desde ticket de ${cleanStore} (${row.rawTicketText}).`
-            : `Agregado desde ticket de ${cleanStore}.`
+          notes: [
+            row.promoNote ? `🏷️ ${row.promoNote}` : '',
+            row.rawTicketText && row.rawTicketText !== row.name
+              ? `Agregado desde ${sourceLabel} de ${cleanStore} (${row.rawTicketText}).`
+              : `Agregado desde ${sourceLabel} de ${cleanStore}.`
+          ].filter(Boolean).join(' • ')
         });
         if (created) {
           nextList = [created, ...nextList];
@@ -956,7 +1088,7 @@ export default function PriceComparatorModule({
 
     showToast(
       'success',
-      '🧾 Ticket Aplicado al Comparador',
+      receiptScanMode === 'price_tag' ? '🏷️ Precios Agregados al Comparador' : '🧾 Ticket Aplicado al Comparador',
       remainingDoubts.length > 0
         ? `${parts.join(' • ')}. Quedan ${remainingDoubts.length} renglón(es) con duda sin subir por si quieres aclararlos o descartarlos.`
         : (parts.join(' • ') || 'Cambios guardados.')
@@ -2512,7 +2644,28 @@ export default function PriceComparatorModule({
                   <span>🏷️ Estoy en la Tienda: Vi un Precio (Comparar y Decidir)</span>
                 </button>
 
-                {/* 4. Button: Escanear Ticket de Compra (Foto) -> Detectar productos nuevos o cambios de precio */}
+                {/* 4. Button: Foto de Precio / Anaquel (1 clic -> lee precio y pregunta tienda si no se ve) */}
+                <input
+                  type="file"
+                  ref={priceTagFileInputRef}
+                  accept="image/*"
+                  className="hidden"
+                  onChange={handlePriceTagPhotoUpload}
+                />
+                <button
+                  type="button"
+                  onClick={() => priceTagFileInputRef.current?.click()}
+                  className={`py-2 px-3.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-2 cursor-pointer shadow-sm ${
+                    isReceiptScannerOpen && receiptScanMode === 'price_tag'
+                      ? 'bg-emerald-500 text-[#0b0c10] border-emerald-400 shadow-lg shadow-emerald-500/20'
+                      : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/40'
+                  }`}
+                >
+                  <Camera className="w-4 h-4" />
+                  <span>📷 Foto de Precio (Anaquel)</span>
+                </button>
+
+                {/* 5. Button: Escanear Ticket de Compra (Foto) -> Detectar productos nuevos o cambios de precio */}
                 <input
                   type="file"
                   ref={receiptFileInputRef}
@@ -2523,9 +2676,10 @@ export default function PriceComparatorModule({
                 <button
                   type="button"
                   onClick={() => {
-                    if (isReceiptScannerOpen) {
+                    if (isReceiptScannerOpen && receiptScanMode === 'receipt') {
                       setIsReceiptScannerOpen(false);
                     } else {
+                      setReceiptScanMode('receipt');
                       setIsReceiptScannerOpen(true);
                       setIsExploringStores(false);
                       setIsStoreVisitOpen(false);
@@ -2535,7 +2689,7 @@ export default function PriceComparatorModule({
                     }
                   }}
                   className={`py-2 px-3.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-2 cursor-pointer shadow-sm ${
-                    isReceiptScannerOpen
+                    isReceiptScannerOpen && receiptScanMode === 'receipt'
                       ? 'bg-sky-500 text-[#0b0c10] border-sky-400 shadow-lg shadow-sky-500/20'
                       : 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border-sky-500/40'
                   }`}
@@ -3358,15 +3512,23 @@ export default function PriceComparatorModule({
         <div className="bg-[#171a24] border border-sky-500/35 p-5 sm:p-6 rounded-2xl space-y-5 animate-fade-in shadow-2xl">
           <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3.5">
             <div className="flex items-center gap-2.5">
-              <div className="p-2.5 rounded-xl bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                <Receipt className="w-5 h-5" />
+              <div className={`p-2.5 rounded-xl border ${
+                receiptScanMode === 'price_tag'
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                  : 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+              }`}>
+                {receiptScanMode === 'price_tag' ? <Camera className="w-5 h-5" /> : <Receipt className="w-5 h-5" />}
               </div>
               <div>
                 <h3 className="text-base sm:text-lg font-bold text-slate-100 font-outfit">
-                  🧾 Escáner de Ticket de Compra IA — Actualizar Precios y Agregar Productos
+                  {receiptScanMode === 'price_tag'
+                    ? '📷 Escáner de Foto de Precios (Anaquel / Etiqueta) IA'
+                    : '🧾 Escáner de Ticket de Compra IA — Actualizar Precios y Agregar Productos'}
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Sube la foto de tu ticket y la IA detectará automáticamente qué productos subieron/bajaron de precio, en qué tienda nueva compraste o qué artículos nuevos conviene agregar.
+                  {receiptScanMode === 'price_tag'
+                    ? 'Sube una foto de un precio o etiqueta de anaquel: detecta producto(s) y precio automáticamente, y si no se ve la tienda te pregunta cuál es.'
+                    : 'Sube la foto de tu ticket y la IA detectará automáticamente qué productos subieron/bajaron de precio, en qué tienda nueva compraste o qué artículos nuevos conviene agregar.'}
                 </p>
               </div>
             </div>
@@ -3374,7 +3536,7 @@ export default function PriceComparatorModule({
               type="button"
               onClick={() => setIsReceiptScannerOpen(false)}
               className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 cursor-pointer"
-              title="Cerrar escáner de ticket"
+              title="Cerrar escáner"
             >
               <X className="w-5 h-5" />
             </button>
@@ -3385,48 +3547,88 @@ export default function PriceComparatorModule({
             <div className="lg:col-span-5 flex items-center gap-3">
               {receiptImage && (
                 <div className="relative w-16 h-20 rounded-lg overflow-hidden border border-sky-500/40 shrink-0">
-                  <img src={receiptImage} alt="Ticket escaneado" className="w-full h-full object-cover" />
+                  <img src={receiptImage} alt="Foto escaneada" className="w-full h-full object-cover" />
                 </div>
               )}
-              <div className="flex-1 space-y-1.5">
-                <button
-                  type="button"
-                  disabled={isScanningReceipt}
-                  onClick={() => receiptFileInputRef.current?.click()}
-                  className="w-full py-2.5 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-[#0b0c10] text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer transition-all shadow-lg disabled:opacity-60"
-                >
-                  {isScanningReceipt ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Leyendo Ticket con Visión IA...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Camera className="w-4 h-4" />
-                      <span>{receiptImage ? 'Subir Otro Ticket' : 'Tomar / Subir Foto del Ticket'}</span>
-                    </>
-                  )}
-                </button>
+              <div className="flex-1 space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isScanningReceipt}
+                    onClick={() => priceTagFileInputRef.current?.click()}
+                    className={`py-2 px-3 rounded-xl text-[11px] font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-md disabled:opacity-60 ${
+                      receiptScanMode === 'price_tag'
+                        ? 'bg-emerald-500 hover:bg-emerald-400 text-[#0b0c10]'
+                        : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/40'
+                    }`}
+                  >
+                    {isScanningReceipt && receiptScanMode === 'price_tag' ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Leyendo Precio...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>📷 Foto de Precio</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isScanningReceipt}
+                    onClick={() => receiptFileInputRef.current?.click()}
+                    className={`py-2 px-3 rounded-xl text-[11px] font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-md disabled:opacity-60 ${
+                      receiptScanMode === 'receipt'
+                        ? 'bg-sky-500 hover:bg-sky-400 text-[#0b0c10]'
+                        : 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/40'
+                    }`}
+                  >
+                    {isScanningReceipt && receiptScanMode === 'receipt' ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Leyendo Ticket...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Receipt className="w-3.5 h-3.5" />
+                        <span>🧾 Foto de Ticket</span>
+                      </>
+                    )}
+                  </button>
+                </div>
                 <p className="text-[10px] text-slate-400">
-                  Funciona con tickets de Costco, Sam&apos;s, Walmart, Aurrera, 3B, Chedraui, Soriana, Farmacias, Petco, etc.
+                  Funciona con etiquetas de anaquel, letreros de precio, capturas en línea y tickets de Costco, Sam&apos;s, Walmart, Aurrera, 3B, Chedraui, Soriana, HEB, Farmacias, etc.
                 </p>
               </div>
             </div>
 
             <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">🏪 Tienda del Ticket</label>
+                <label className={`block text-[10px] font-bold uppercase mb-1 ${
+                  (receiptStoreNeedsPrompt || !receiptStoreName.trim()) ? 'text-amber-300' : 'text-slate-400'
+                }`}>
+                  🏪 {receiptScanMode === 'price_tag' ? 'Tienda del Precio' : 'Tienda del Ticket'}
+                  {(receiptStoreNeedsPrompt || !receiptStoreName.trim()) && ' (Requerida)'}
+                </label>
                 <input
+                  ref={receiptStoreInputRef}
                   type="text"
                   list="stores-preset-list"
                   value={receiptStoreName}
                   onChange={(e) => handleUpdateReceiptStoreName(e.target.value)}
-                  placeholder="Ej. Costco, Walmart, Tiendas 3B..."
-                  className="w-full bg-[#171a24] border border-sky-500/30 rounded-lg py-2 px-3 text-slate-100 text-xs font-semibold focus:outline-none focus:border-sky-400"
+                  placeholder="¿En qué tienda viste este precio? Ej. Costco..."
+                  className={`w-full bg-[#171a24] rounded-lg py-2 px-3 text-slate-100 text-xs font-semibold focus:outline-none transition-all ${
+                    (receiptStoreNeedsPrompt || !receiptStoreName.trim())
+                      ? 'border-2 border-amber-400 ring-2 ring-amber-400/25 focus:border-amber-300'
+                      : 'border border-sky-500/30 focus:border-sky-400'
+                  }`}
                 />
               </div>
               <div>
-                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">📅 Fecha del Ticket</label>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                  📅 {receiptScanMode === 'price_tag' ? 'Fecha del Precio' : 'Fecha del Ticket'}
+                </label>
                 <input
                   type="date"
                   value={receiptDate}
@@ -3436,6 +3638,36 @@ export default function PriceComparatorModule({
               </div>
             </div>
           </div>
+
+          {/* Ask user which store it is when NOT visible in the photo */}
+          {(receiptStoreNeedsPrompt || (receiptImage && !receiptStoreName.trim())) && (
+            <div className="p-4 rounded-xl bg-amber-500/15 border-2 border-amber-400/60 space-y-2.5 shadow-lg">
+              <div className="flex items-start gap-2.5">
+                <Store className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p className="text-xs sm:text-sm font-extrabold text-amber-200">
+                    🏪 ¿De qué tienda es esta foto?
+                  </p>
+                  <p className="text-[11px] text-amber-100/90 leading-relaxed">
+                    {receiptStoreHint || 'No alcancé a ver el nombre de la tienda en la imagen.'}{' '}
+                    <strong>Elige una tienda abajo (o escríbela arriba)</strong> para comparar con tus registros y guardar el precio correctamente:
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {storesPreset.map(st => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => handleUpdateReceiptStoreName(st)}
+                    className="px-2.5 py-1 rounded-lg bg-[#0b0c10] hover:bg-amber-400 text-amber-200 hover:text-[#0b0c10] border border-amber-400/45 text-[11px] font-bold transition-all cursor-pointer"
+                  >
+                    + {st}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {receiptSummaryNote && (
             <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/25 text-xs text-sky-200 flex items-center gap-2">
@@ -3567,9 +3799,14 @@ export default function PriceComparatorModule({
                             </label>
 
                             <div className="flex items-center gap-2">
+                              {row.promoNote && (
+                                <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-500/40 text-[10px] font-bold">
+                                  🏷️ {row.promoNote}
+                                </span>
+                              )}
                               {row.rawTicketText && (
                                 <span className="text-[10px] text-slate-400 font-mono truncate max-w-[200px]" title={row.rawTicketText}>
-                                  Ticket: &quot;{row.rawTicketText}&quot;
+                                  {receiptScanMode === 'price_tag' ? 'Etiqueta:' : 'Ticket:'} &quot;{row.rawTicketText}&quot;
                                 </span>
                               )}
                               {!isDoubt && (
@@ -3721,7 +3958,9 @@ export default function PriceComparatorModule({
                   </div>
                 ) : (
                   <div className="p-6 rounded-xl bg-[#0b0c10]/60 border border-dashed border-slate-700 text-center text-xs text-slate-400">
-                    Sube la foto de tu ticket arriba para detectar productos y cambios de precio automáticamente.
+                    {receiptScanMode === 'price_tag'
+                      ? 'Sube la foto de un precio o etiqueta de anaquel arriba para detectarlo y agregarlo al comparador automáticamente.'
+                      : 'Sube la foto de tu ticket arriba para detectar productos y cambios de precio automáticamente.'}
                   </div>
                 )}
 
@@ -3744,6 +3983,8 @@ export default function PriceComparatorModule({
                           setReceiptRows([]);
                           setReceiptImage('');
                           setReceiptSummaryNote('');
+                          setReceiptStoreNeedsPrompt(false);
+                          setReceiptStoreHint('');
                         }}
                         className="px-3.5 py-2 rounded-xl border border-slate-700 hover:bg-slate-800 text-slate-300 text-xs font-bold cursor-pointer"
                       >

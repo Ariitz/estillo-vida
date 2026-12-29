@@ -5190,10 +5190,11 @@ export const analyzeReceiptImage = async (base64Data, mimeType, apiKey, existing
   if (!apiKey || !apiKey.trim()) {
     return {
       isFallback: true,
-      storeName: 'Supermercado',
+      storeName: '',
+      storeDetected: false,
       purchaseDate: todayStr,
       totalAmount: 0,
-      summaryNote: 'Configura tu Gemini API Key en "Sincronizar Nube" para leer automáticamente todos los renglones y precios de la foto del ticket. Mientras tanto puedes agregar o verificar líneas manualmente aquí.',
+      summaryNote: 'Configura tu Gemini API Key en "Sincronizar Nube" para leer automáticamente todos los renglones y precios de la foto del ticket. Mientras tanto puedes elegir la tienda y agregar líneas manualmente aquí.',
       items: []
     };
   }
@@ -5217,7 +5218,7 @@ export const analyzeReceiptImage = async (base64Data, mimeType, apiKey, existing
 Eres un sistema experto de OCR financiero y lectura de tickets de supermercado/farmacia en México (Costco, Sam's Club, Walmart, Bodega Aurrera, Tiendas 3B, Chedraui, Soriana, HEB, La Comer, City Market, Farmacias Guadalajara, Farmacia del Ahorro, Petco, OXXO, etc.).
 
 Analiza la fotografía de este TICKET DE COMPRA y extrae:
-1. Nombre normalizado de la tienda (ej. "Costco", "Sam's Club", "Walmart", "Bodega Aurrera", "Tiendas 3B", "Chedraui", "Soriana", "HEB", "Farmacias Guadalajara", "Farmacias del Ahorro", "Petco", etc.).
+1. Nombre normalizado de la tienda SOLO si es visible o claramente identificable en el ticket (ej. "Costco", "Sam's Club", "Walmart", "Bodega Aurrera", "Tiendas 3B", "Chedraui", "Soriana", "HEB", "Farmacias Guadalajara", "Farmacias del Ahorro", "Petco", etc.). Si el encabezado está recortado o NO se ve el nombre de la tienda, pon "storeName": "" y "storeDetected": false (NO inventes "Supermercado").
 2. Fecha de compra en formato YYYY-MM-DD (si no es legible, usa "${todayStr}").
 3. Cada producto comprado en el ticket (ignora líneas de subtotal, IVA, total, cambio, pago con tarjeta, descuentos vacíos o bolsas salvo que sean relevantes).
 4. Traduce las abreviaturas claras de ticket a nombres comprensibles en español (ej. "JAM PAV SAN RAF 250G" -> name: "Jamón", variety: "Pechuga de Pavo San Rafael 250g", quantity: 250; "PAP HIG KIRK 40R" -> name: "Papel Higiénico", variety: "Kirkland 40 rollos", quantity: 40; "YOG GRIEGO OIKOS 900G" -> name: "Yogurt Griego", variety: "Oikos Natural 900g", quantity: 900).
@@ -5239,10 +5240,11 @@ Para CADA producto del ticket, verifica si corresponde a alguno de los productos
 
 Responde EXCLUSIVAMENTE con un objeto JSON válido con esta estructura exacta:
 {
-  "storeName": "Nombre normalizado de la tienda",
+  "storeName": "Nombre normalizado de la tienda o vacío \"\" si no se ve en la foto",
+  "storeDetected": true,
   "purchaseDate": "YYYY-MM-DD",
   "totalAmount": 0,
-  "summaryNote": "Resumen breve de 1 oración sobre lo detectado en el ticket (mencionando si hubo líneas dudosas o códigos que requieren confirmación).",
+  "summaryNote": "Resumen breve de 1 oración sobre lo detectado en el ticket (mencionando si hubo líneas dudosas o si no se vio la tienda).",
   "items": [
     {
       "rawTicketText": "Texto exacto tal como aparece en el ticket",
@@ -5262,7 +5264,13 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con esta estructura exacta:
 }
 `;
 
-  const models = ['gemini-flash-latest', 'gemini-3.5-flash', 'gemini-flash-lite-latest'];
+  const models = [
+    'gemini-2.5-flash',
+    'gemini-flash-latest',
+    'gemini-2.0-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-flash-lite-latest'
+  ];
   let lastError = null;
 
   for (const model of models) {
@@ -5308,10 +5316,14 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con esta estructura exacta:
       const parsed = JSON.parse(cleaned);
       const parsedItems = Array.isArray(parsed.items) ? parsed.items : [];
       const validCategories = ['Despensa', 'Skincare', 'Dental', 'Higiene', 'Limpieza', 'Mascota', 'Otros'];
+      const rawStoreName = String(parsed.storeName || '').trim();
+      const isGenericStoreLabel = !rawStoreName || /^(supermercado|tienda|desconocida|no\s+visible|n\/a|unknown|ninguna)$/i.test(rawStoreName);
+      const storeDetected = parsed.storeDetected !== false && !isGenericStoreLabel;
 
       return {
         isFallback: false,
-        storeName: String(parsed.storeName || 'Supermercado').trim(),
+        storeName: storeDetected ? rawStoreName : '',
+        storeDetected,
         purchaseDate: /^\d{4}-\d{2}-\d{2}$/.test(String(parsed.purchaseDate || '')) ? parsed.purchaseDate : todayStr,
         totalAmount: Number(parsed.totalAmount) || 0,
         summaryNote: String(parsed.summaryNote || `Se detectaron ${parsedItems.length} producto(s) en tu ticket.`),
@@ -5359,10 +5371,217 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con esta estructura exacta:
 
   return {
     isFallback: true,
-    storeName: 'Supermercado',
+    storeName: '',
+    storeDetected: false,
     purchaseDate: todayStr,
     totalAmount: 0,
-    summaryNote: `No se pudo leer el ticket automáticamente (${lastError?.message || 'revisa tu conexión o API Key'}). Puedes agregar o verificar renglones manualmente abajo.`,
+    summaryNote: `No se pudo leer el ticket automáticamente (${lastError?.message || 'revisa tu conexión o API Key'}). Puedes indicar la tienda y agregar renglones manualmente abajo.`,
+    items: []
+  };
+};
+
+// ==========================================
+// 13. AI SHELF PRICE TAG / PRICE SIGN SCANNER
+// ==========================================
+
+/**
+ * Analyzes a photo of one or more supermarket/pharmacy shelf price tags, aisle signs,
+ * price stickers, or online store price screenshots.
+ * Extracts products, varieties, prices, quantities, promo notes, and ONLY sets storeDetected=true
+ * when the store is genuinely visible or unambiguously identifiable in the photo.
+ */
+export const analyzePriceTagImage = async (base64Data, mimeType, apiKey, existingItems = []) => {
+  const todayStr = new Date().toISOString().split('T')[0];
+
+  if (!apiKey || !apiKey.trim()) {
+    return {
+      isFallback: true,
+      storeName: '',
+      storeDetected: false,
+      storeHint: 'Sin API Key de Gemini configurada.',
+      purchaseDate: todayStr,
+      summaryNote: 'Configura tu Gemini API Key en Sync para leer fotos de precios automáticamente, o selecciona la tienda y agrega el precio manualmente abajo.',
+      items: []
+    };
+  }
+
+  const compactInventory = (Array.isArray(existingItems) ? existingItems : [])
+    .filter(it => it && it.name)
+    .slice(0, 80)
+    .map(it => ({
+      id: it.id,
+      name: it.name,
+      category: it.category || 'Despensa',
+      favoriteVariety: it.favoriteVariety || '',
+      stores: (Array.isArray(it.stores) ? it.stores : []).map(s => ({
+        store: s.storeName,
+        variety: s.variety || '',
+        price: s.price,
+        qty: s.quantity
+      }))
+    }));
+
+  const prompt = `
+Eres un sistema experto en visión artificial para leer FOTOS DE PRECIOS EN ANAQUEL / ETIQUETAS DE PRECIO / LETREROS DE SUPERMERCADO O FARMACIA en México (y también capturas de pantalla de precios en tiendas en línea).
+
+Analiza cuidadosamente esta fotografía y extrae:
+1. DETECCIÓN DE TIENDA (REGLA MUY ESTRICTA — NUNCA ADIVINES SIN EVIDENCIA):
+   - Pon "storeDetected": true y "storeName" con el nombre normalizado (ej. "Costco", "Sam's Club", "Walmart", "Bodega Aurrera", "Tiendas 3B", "Chedraui", "Soriana", "HEB", "La Comer", "City Market", "Farmacias Guadalajara", "Farmacia del Ahorro", "Petco", "Amazon", "Mercado Libre", "Liverpool") **ÚNICAMENTE** si en la foto se ve claramente:
+     * El nombre o logotipo de la tienda en el letrero/etiqueta/estante/captura, O
+     * Una marca propia exclusiva inequívoca de esa tienda (ej. "Kirkland Signature" -> "Costco", "Member's Mark" -> "Sam's Club", "Nuestro Campo" / "Vaca Blanca" -> "Tiendas 3B", "Hill Country Fare" -> "HEB", "Mamá Lucha" / "Bodega Aurrera" -> "Bodega Aurrera", "Precíssimo" -> "Soriana").
+   - Si es una etiqueta blanca/amarilla/genérica de anaquel o un acercamiento al precio donde NO se ve claramente de qué tienda es:
+     * **DEBES** poner "storeName": "" y "storeDetected": false
+     * En "storeHint" explica brevemente (ej. "No se ve el logotipo ni el nombre de la tienda en la etiqueta del anaquel.").
+   - NUNCA pongas "Supermercado" ni adivines una tienda si no hay evidencia visual clara en la foto.
+
+2. TODOS LOS PRODUCTOS Y PRECIOS VISIBLES EN LA FOTO:
+   - Puede haber 1 solo letrero de precio o varios productos/etiquetas en la misma foto; extrae cada producto con precio visible.
+   - Si hay precio regular tachado y precio de oferta/rebaja/socio, usa el **precio activo más bajo** en "price" y anota el detalle en "promoNote" (ej. "Rebaja desde $129", "2x$90", "Precio socio").
+   - Si el producto aparece físicamente junto a la etiqueta de precio, combina la información del empaque (marca, gramos/ml/piezas, sabor/variedad) con el precio de la etiqueta.
+   - En "quantity" extrae el contenido numérico útil para comparar precio unitario (ej. 900 para 900g, 40 para 40 rollos, 1000 para 1L o 1kg, o 1 si es pieza única) y en "unitLabel" la unidad ("g", "ml", "kg", "L", "rollos", "pza", "pzas").
+   - Si el nombre del producto en la etiqueta está borroso, incompleto o usa una abreviatura dudosa, marca "needsClarification": true y redacta "clarificationQuestion" preguntándole a la usuaria qué producto es.
+
+3. CRUCE CON EL CATÁLOGO ACTUAL DE LA USUARIA:
+${JSON.stringify(compactInventory)}
+- Si un producto corresponde con alta certeza a un producto ya registrado arriba, pon su "id" exacto en "matchedExistingId". Si no existe o no hay certeza, pon null.
+
+Responde EXCLUSIVAMENTE con un objeto JSON válido con esta estructura exacta:
+{
+  "storeName": "",
+  "storeDetected": false,
+  "storeHint": "Explicación corta de cómo se identificó la tienda o por qué no fue visible",
+  "summaryNote": "Resumen breve de 1 oración de los precios detectados en la foto.",
+  "items": [
+    {
+      "rawTagText": "Texto exacto leído en la etiqueta de precio",
+      "name": "Nombre general limpio del producto (ej. Yogurt Griego, Papel Higiénico, Aceite de Oliva)",
+      "variety": "Marca / variedad / presentación exacta (ej. Oikos Natural 900g)",
+      "category": "Despensa" | "Skincare" | "Dental" | "Higiene" | "Limpieza" | "Mascota" | "Otros",
+      "price": 89.5,
+      "quantity": 900,
+      "unitLabel": "g",
+      "promoNote": "",
+      "matchedExistingId": null,
+      "confidence": "high" | "medium" | "low",
+      "needsClarification": false,
+      "clarificationQuestion": "",
+      "possibleInterpretations": []
+    }
+  ]
+}
+`;
+
+  const models = [
+    'gemini-2.5-flash',
+    'gemini-flash-latest',
+    'gemini-2.0-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-flash-lite-latest'
+  ];
+  let lastError = null;
+
+  for (const model of models) {
+    try {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey.trim()}`;
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: prompt },
+                {
+                  inline_data: {
+                    mime_type: mimeType || 'image/jpeg',
+                    data: base64Data
+                  }
+                }
+              ]
+            }
+          ],
+          generationConfig: {
+            response_mime_type: 'application/json',
+            temperature: 0.15
+          }
+        })
+      });
+
+      if (!response.ok) {
+        const errJson = await response.json().catch(() => ({}));
+        throw new Error(errJson.error?.message || `HTTP ${response.status}`);
+      }
+
+      const data = await response.json();
+      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!rawText) throw new Error('Respuesta vacía al leer foto de precio.');
+
+      let cleaned = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      if (jsonMatch) cleaned = jsonMatch[0];
+
+      const parsed = JSON.parse(cleaned);
+      const parsedItems = Array.isArray(parsed.items) ? parsed.items : [];
+      const validCategories = ['Despensa', 'Skincare', 'Dental', 'Higiene', 'Limpieza', 'Mascota', 'Otros'];
+
+      const rawStoreName = String(parsed.storeName || '').trim();
+      const isGenericStoreLabel = !rawStoreName || /^(supermercado|tienda|desconocida|no\s+visible|n\/a|unknown|ninguna)$/i.test(rawStoreName);
+      const storeDetected = parsed.storeDetected === true && !isGenericStoreLabel;
+
+      return {
+        isFallback: false,
+        storeName: storeDetected ? rawStoreName : '',
+        storeDetected,
+        storeHint: String(parsed.storeHint || (storeDetected ? `Tienda detectada: ${rawStoreName}` : 'No se vio el nombre de la tienda en la foto.')).trim(),
+        purchaseDate: todayStr,
+        summaryNote: String(parsed.summaryNote || `Se detectaron ${parsedItems.length} precio(s) en tu foto.`),
+        items: parsedItems
+          .filter(it => it && (it.name || it.rawTagText) && Number(it.price) > 0)
+          .map((it, idx) => {
+            const rawTagText = String(it.rawTagText || it.name || '').trim();
+            const cleanName = String(it.name || '').trim();
+            const confidence = ['high', 'medium', 'low'].includes(String(it.confidence || '').toLowerCase())
+              ? String(it.confidence).toLowerCase()
+              : 'medium';
+            const crypticDetected = isCrypticReceiptProductName(cleanName, rawTagText);
+            const needsClarification = Boolean(it.needsClarification) || confidence === 'low' || crypticDetected;
+            const possibleInterpretations = Array.isArray(it.possibleInterpretations)
+              ? it.possibleInterpretations.map(s => String(s || '').trim()).filter(Boolean).slice(0, 3)
+              : [];
+
+            return {
+              id: `ptag-${Date.now()}-${idx}`,
+              rawTicketText: rawTagText,
+              name: cleanName || rawTagText,
+              variety: String(it.variety || '').trim(),
+              category: validCategories.includes(it.category) ? it.category : 'Despensa',
+              price: Number(it.price) || 0,
+              quantity: Math.max(1, Number(it.quantity) || 1),
+              unitLabel: String(it.unitLabel || 'pza').trim(),
+              promoNote: String(it.promoNote || '').trim(),
+              matchedExistingId: (!needsClarification && it.matchedExistingId && it.matchedExistingId !== 'null') ? String(it.matchedExistingId) : null,
+              confidence: crypticDetected ? 'low' : confidence,
+              needsClarification,
+              clarificationQuestion: needsClarification
+                ? String(it.clarificationQuestion || `La etiqueta muestra "${rawTagText}" ($${(Number(it.price) || 0).toFixed(2)}). Confirma el nombre exacto del producto antes de guardarlo.`).trim()
+                : '',
+              possibleInterpretations
+            };
+          })
+      };
+    } catch (err) {
+      console.warn(`Price tag analysis with ${model} failed:`, err.message);
+      lastError = err;
+    }
+  }
+
+  return {
+    isFallback: true,
+    storeName: '',
+    storeDetected: false,
+    storeHint: 'No se pudo identificar la tienda automáticamente.',
+    purchaseDate: todayStr,
+    summaryNote: `No se pudo leer la foto de precio automáticamente (${lastError?.message || 'revisa tu conexión o API Key'}). Elige la tienda y agrega el producto manualmente abajo.`,
     items: []
   };
 };
