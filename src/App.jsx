@@ -77,8 +77,9 @@ import {
 
 const initialSchedule = [
   { id: 1, time: '06:00 AM', title: 'Estiramientos en cama', desc: 'Abrazo de rodillas (30s), Giro espinal supino (30s/lado), Gato-vaca.', category: 'morning', completed: false },
+  { id: 'morning-weigh-in', time: '06:10 AM', title: 'Pesaje en ayunas', desc: 'Pesarse en ayunas al levantarse (antes de higiene oral e hidratación) para registrar el peso objetivo real.', category: 'morning', completed: false },
   { id: 2, time: '06:15 AM', title: 'Higiene oral preventiva', desc: 'Cepillo suave a 45°, raspador lingual de cobre/acero, hilo dental.', category: 'morning', completed: false },
-  { id: 3, time: '06:20 AM', title: 'Hidratación primaria & Pesaje', desc: 'Tomar agua tibia sola o con limón. Pesarse en ayunas (peso objetivo).', category: 'morning', completed: false },
+  { id: 3, time: '06:20 AM', title: 'Hidratación primaria', desc: 'Tomar agua tibia sola o con limón después de la higiene oral matutina.', category: 'morning', completed: false },
   { id: 4, time: '07:00 AM', title: 'Entrenamiento matutino', desc: 'Lagartijas / push-ups para elevación de busto y fuerza postural.', category: 'morning', completed: false },
   { id: 5, time: '07:45 AM', title: 'Ducha metodológica', desc: 'Shampoo de chile/romero, acondicionador de medios a puntas (5 min), jabón de arroz, limpiador facial CeraVe, enjuague frío.', category: 'morning', completed: false },
   { id: 6, time: '08:15 AM', title: 'Secado y cuidado corporal', desc: 'Turbante de microfibra, crema de urea en codos/talones, crema hidratante con FPS 30+.', category: 'morning', completed: false },
@@ -654,10 +655,136 @@ export default function App() {
     return { list: merged, didMigrate: true };
   };
 
-  const [schedule, setSchedule] = useState(() => {
-    const res = ensurePostMealOralHygiene(getSavedArray('aura-schedule', initialSchedule), {
-      storageFlag: 'aura-migrated-oral-meals-v2'
+  const formatMinutesTo12h = (totalMins) => {
+    const safe = Math.max(0, Math.min(23 * 60 + 59, Math.round(totalMins)));
+    const h24 = Math.floor(safe / 60);
+    const m = safe % 60;
+    const period = h24 >= 12 ? 'PM' : 'AM';
+    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    return `${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${period}`;
+  };
+
+  // Ensure morning routine order: Pesaje en ayunas -> Higiene oral matutina -> Hidratación primaria
+  const ensureMorningWeighOralHydrationOrder = (
+    rawList,
+    { storageFlag = 'aura-migrated-morning-order-v1' } = {}
+  ) => {
+    const sanitized = sanitizeScheduleList(rawList);
+    if (localStorage.getItem(storageFlag) === 'true') {
+      return { list: sanitized, didMigrate: false };
+    }
+
+    let nextList = sanitized.map(it => ({ ...it }));
+    let changed = false;
+
+    const isMorningWakeOral = (it) => {
+      if (!it || it.category !== 'morning') return false;
+      const text = `${it.title || ''} ${it.desc || ''}`;
+      const isOral = /higiene\s+(oral|dental|bucal)|limpieza\s+(oral|dental|bucal)|cepillado|raspador\s+lingual/i.test(text);
+      const isPostBreakfast = /desayuno|despu[eé]s\s+de|post/i.test(text) || parseScheduleTimeMinutes(it.time) >= 510;
+      return isOral && !isPostBreakfast;
+    };
+
+    const isMorningHydration = (it) =>
+      it && it.category === 'morning' && /hidrataci[oó]n|agua\s+tibia/i.test(`${it.title || ''} ${it.desc || ''}`);
+
+    const isMorningWeigh = (it) =>
+      it && it.category === 'morning' && /pesaje|pesar(se|me)?/i.test(`${it.title || ''} ${it.desc || ''}`);
+
+    const oralIdx = nextList.findIndex(isMorningWakeOral);
+    const oralItem = oralIdx >= 0 ? nextList[oralIdx] : null;
+    const oralMins = oralItem ? parseScheduleTimeMinutes(oralItem.time) : 375; // default 06:15 AM
+    const safeOralMins = oralMins >= 0 ? oralMins : 375;
+
+    // Separate combined "Hidratación primaria & Pesaje" block if present
+    const combinedIdx = nextList.findIndex(it => isMorningHydration(it) && isMorningWeigh(it));
+    if (combinedIdx >= 0) {
+      const comb = nextList[combinedIdx];
+      const cleanedTitle = String(comb.title || 'Hidratación primaria')
+        .replace(/\s*[&+y/-]\s*pesaje\b/gi, '')
+        .replace(/\bpesaje\s*[&+y/-]\s*/gi, '')
+        .trim() || 'Hidratación primaria';
+      const cleanedDesc = String(comb.desc || '')
+        .replace(/\s*pesarse\s+en\s+ayunas[^.]*\.?/gi, '')
+        .trim() || 'Tomar agua tibia sola o con limón después de la higiene oral matutina.';
+      nextList[combinedIdx] = {
+        ...comb,
+        title: cleanedTitle,
+        desc: cleanedDesc
+      };
+      changed = true;
+    }
+
+    // Ensure a dedicated morning weigh-in block exists strictly BEFORE morning oral hygiene
+    const weighIdx = nextList.findIndex(it => isMorningWeigh(it) && !isMorningHydration(it));
+    const targetWeighMins = Math.max(0, safeOralMins - 5);
+    const targetWeighTime = formatMinutesTo12h(targetWeighMins);
+
+    if (weighIdx < 0) {
+      nextList.push({
+        id: 'morning-weigh-in',
+        time: targetWeighTime,
+        title: 'Pesaje en ayunas',
+        desc: 'Pesarse en ayunas al levantarse (antes de higiene oral e hidratación) para registrar el peso objetivo real.',
+        category: 'morning',
+        completed: false
+      });
+      changed = true;
+    } else {
+      const currentWeighMins = parseScheduleTimeMinutes(nextList[weighIdx].time);
+      if (currentWeighMins < 0 || currentWeighMins >= safeOralMins) {
+        nextList[weighIdx] = {
+          ...nextList[weighIdx],
+          time: targetWeighTime
+        };
+        changed = true;
+      }
+    }
+
+    // Ensure morning hydration is strictly AFTER morning oral hygiene
+    const hydrIdx = nextList.findIndex(isMorningHydration);
+    if (hydrIdx >= 0) {
+      const currentHydrMins = parseScheduleTimeMinutes(nextList[hydrIdx].time);
+      if (currentHydrMins < 0 || currentHydrMins <= safeOralMins) {
+        nextList[hydrIdx] = {
+          ...nextList[hydrIdx],
+          time: formatMinutesTo12h(safeOralMins + 5)
+        };
+        changed = true;
+      }
+    }
+
+    try {
+      localStorage.setItem(storageFlag, 'true');
+    } catch (e) {}
+
+    if (!changed) return { list: sanitized, didMigrate: false };
+
+    const merged = sanitizeScheduleList(nextList);
+    try {
+      localStorage.setItem('aura-schedule', JSON.stringify(merged));
+      localStorage.setItem('aura-last-updated', Date.now().toString());
+    } catch (e) {
+      console.warn('Could not persist migrated morning routine order:', e);
+    }
+    return { list: merged, didMigrate: true };
+  };
+
+  const applyScheduleMigrations = (rawList, { isCloud = false } = {}) => {
+    const oralRes = ensurePostMealOralHygiene(rawList, {
+      storageFlag: isCloud ? 'aura-migrated-oral-meals-v2-cloud' : 'aura-migrated-oral-meals-v2'
     });
+    const orderRes = ensureMorningWeighOralHydrationOrder(oralRes.list, {
+      storageFlag: isCloud ? 'aura-migrated-morning-order-v1-cloud' : 'aura-migrated-morning-order-v1'
+    });
+    return {
+      list: orderRes.list,
+      didMigrate: oralRes.didMigrate || orderRes.didMigrate
+    };
+  };
+
+  const [schedule, setSchedule] = useState(() => {
+    const res = applyScheduleMigrations(getSavedArray('aura-schedule', initialSchedule), { isCloud: false });
     if (res.didMigrate) {
       pendingMigrationPushRef.current = true;
     }
@@ -942,9 +1069,7 @@ export default function App() {
       localStorage.setItem('aura-water', wt.toString());
     }
     if (Array.isArray(data.schedule)) {
-      const migrated = ensurePostMealOralHygiene(data.schedule, {
-        storageFlag: 'aura-migrated-oral-meals-v2-cloud'
-      });
+      const migrated = applyScheduleMigrations(data.schedule, { isCloud: true });
       setSchedule(migrated.list);
       localStorage.setItem('aura-schedule', JSON.stringify(migrated.list));
       if (migrated.didMigrate) {

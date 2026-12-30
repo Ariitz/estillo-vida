@@ -1061,21 +1061,19 @@ export default function PetCareModule({
         <div className="absolute top-0 right-0 w-80 h-80 bg-gradient-to-br from-[#e0a96d]/10 via-amber-500/5 to-transparent rounded-full blur-3xl pointer-events-none" />
 
         <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6 relative z-10">
-          <div className="flex items-center gap-5">
-            <div className="relative">
-              <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-gradient-to-br from-[#e0a96d]/20 to-[#b37d46]/10 border-2 border-[#e0a96d]/40 flex items-center justify-center text-[#e0a96d] shadow-lg">
-                <Dog className="w-10 h-10 sm:w-12 sm:h-12" />
-              </div>
-              <span className="absolute -bottom-1 -right-1 px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold tracking-wider uppercase">
-                {petData?.profile?.ageYears || 12} Años
-              </span>
+          <div className="flex items-start sm:items-center gap-4 sm:gap-5 min-w-0">
+            <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-gradient-to-br from-[#e0a96d]/20 to-[#b37d46]/10 border-2 border-[#e0a96d]/40 flex items-center justify-center text-[#e0a96d] shadow-lg shrink-0">
+              <Dog className="w-10 h-10 sm:w-12 sm:h-12" />
             </div>
 
-            <div className="space-y-1">
-              <div className="flex items-center gap-3">
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
                 <h1 className="text-2xl sm:text-3xl font-black font-outfit text-slate-100 tracking-tight">
                   {petName}
                 </h1>
+                <span className="px-2.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/35 text-xs font-bold uppercase tracking-wide whitespace-nowrap">
+                  {petData?.profile?.ageYears || 12} Años
+                </span>
                 <span className="px-2.5 py-0.5 rounded-md bg-[#e0a96d]/15 text-[#e0a96d] border border-[#e0a96d]/30 text-xs font-bold">
                   {petData?.profile?.gender || 'Hembra'} • {petData?.profile?.breed || 'Pastor Alemán Pelo Largo'}
                 </span>
